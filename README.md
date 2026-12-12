@@ -4,13 +4,13 @@ A standalone Rust and [GPUI](https://github.com/zed-industries/gpui) prototype b
 
 ## Run
 
-Use Windows 11 with Rustup, Rust 1.100.0 MSVC and Visual Studio C++ build tools. Run `cargo run --locked` in this folder. Run `cargo test --locked` for the temporary-directory cleanup test.
+Use Windows 11 with Rustup, Rust 1.100.0 MSVC and Visual Studio C++ build tools. Run `cargo run --locked` in this folder. Run `cargo test --locked` for the temporary-directory cleanup tests.
 
 1. Wait for Scan complete. Click a row to inspect the folder in Explorer.
-2. Choose Clean to review paths, counts and sizes. More plans filters by category.
+2. Choose Clean to review paths, counts and sizes. Use a category Clean button to limit the preview. Review shows retained and eligible amounts. More plans switches between 30 days (default) and 7 days, triggering a fresh scan.
 3. Cancel to keep everything. Clean permanently bypasses the Recycle Bin. Close package managers first.
 
-Only files modified more than 30 days ago in LocalAppData under npm-cache/_logs, pip/Cache/http or pip/Cache/http-v2 can be offered. A cleanup rechecks paths, lengths and timestamps. Age is a heuristic and does not establish that a file is idle. The scanner skips reparse points. No automatic cleaning, network requests or background service. Ask copies a question locally when requested.
+Only npm .log files, pip HTTP cache keys and bodies, and NuGet HTTP .dat files older than the selected cutoff in their default LocalAppData folders can be offered. Incomplete scans of a folder exclude it from cleanup. Last modified is the newest file modification in the folder. Last use is unknown because Windows access times cannot establish actual use. The blue segment has a three-pixel minimum for visibility. The numeric label is the eligible logical size. A cleanup rechecks paths, lengths and timestamps. Age is a heuristic and does not establish that a file is idle. The scanner skips reparse points. No automatic cleaning, network requests or background service. Ask copies a question locally when requested.
 
 ## Scope
 

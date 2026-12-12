@@ -53,6 +53,8 @@ struct Poo {
     items: Vec<Item>,
     page: usize,
     busy: bool,
+    week: bool,
+    expanded: Option<usize>,
     ask: bool,
     plans: bool,
     hidden: bool,
@@ -62,6 +64,24 @@ struct Poo {
     total: u64,
 }
 impl Poo {
+    fn days(&self) -> u64 {
+        if self.week { 7 } else { 30 }
+    }
+    fn cancel(&mut self) {
+        self.review = None;
+    }
+    fn preview(&mut self, ids: &[usize]) {
+        if self.busy {
+            return;
+        }
+        let selected: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|&k| self.items[k].eligible() > 0)
+            .collect();
+        self.review = (!selected.is_empty()).then_some(selected);
+    }
+
     fn refresh(&mut self, delete: bool, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -87,9 +107,10 @@ impl Poo {
         self.free = fs2::available_space(&drive).unwrap_or(0);
         self.total = fs2::total_space(&drive).unwrap_or(0);
         let (tx, rx) = async_channel::unbounded();
+        let days = self.days();
         let task = cx.background_executor().spawn(async move {
             let skipped = scan::clean(plan);
-            scan::scan(|i| {
+            scan::scan(days, |i| {
                 let _ = tx.try_send(i);
             });
             drop(tx);
@@ -131,7 +152,7 @@ impl Poo {
     }
 }
 impl Render for Poo {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut links = vec![
             ("Overview", "\u{ec4a}", BLUE),
             ("Browse", "\u{e8fd}", BLUE),
@@ -148,22 +169,6 @@ impl Render for Poo {
             .border_r_1()
             .border_color(rgb(0xd5d5d5))
             .px(px(10.));
-        let mut lights = row().gap(px(9.)).pl(px(9.));
-        for (k, c) in [0xff6058, 0xffbd2e, 0x28c840].into_iter().enumerate() {
-            lights = lights.child(
-                div()
-                    .id(("light", k))
-                    .size(px(14.))
-                    .bg(rgb(c))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .on_click(move |_, w, cx| match k {
-                        0 => cx.quit(),
-                        1 => w.minimize_window(),
-                        _ => w.zoom_window(),
-                    }),
-            )
-        }
         let toggle = row()
             .id("sidebar")
             .size(px(36.))
@@ -182,7 +187,7 @@ impl Render for Poo {
             .h(px(52.))
             .flex_shrink_0()
             .justify_between()
-            .child(lights)
+            .when(!self.hidden, |bar| bar.child(bold("Poo", 15.).pl(px(10.))))
             .child(toggle);
         if !self.hidden {
             side = side.child(top);
@@ -258,7 +263,9 @@ impl Render for Poo {
         let ready = sum(&eligible);
         let held = self.items.iter().map(|i| i.size).sum::<u64>();
         let all = self.items.iter().map(Item::eligible).sum::<u64>();
-        let other = self.total.saturating_sub(self.free + held);
+        let used = self.total.saturating_sub(self.free);
+        let held = held.min(used).max(all);
+        let other = used.saturating_sub(held);
         let mut bar = row()
             .w_full()
             .h(px(11.))
@@ -267,7 +274,7 @@ impl Render for Poo {
             .bg(rgb(0xeeeeee));
         let mut legend = row().gap_x(px(22.)).gap_y(px(5.)).flex_wrap();
         for (name, n, color) in [
-            ("Not in use", all, BLUE),
+            ("Reclaimable", all, BLUE),
             ("Check first & kept", held - all, 0xb2b2b2),
             ("Other files", other, 0xe5e5e5),
             ("Free", self.free, 0xeeeeee),
@@ -276,6 +283,7 @@ impl Render for Poo {
                 div()
                     .h_full()
                     .w(relative(n as f32 / self.total.max(1) as f32))
+                    .when(color == BLUE && n > 0, |d| d.min_w(px(3.)).flex_shrink_0())
                     .bg(rgb(color))
                     .when(name == "Other files", |d| {
                         d.child(div().size_full().bg(pattern_slash(rgb(0xb6b6b6), 1., 4.)))
@@ -294,7 +302,7 @@ impl Render for Poo {
                             }),
                     )
                     .child(label(name, 12.5, GRAY))
-                    .child(bold(fmt(n), 12.5)),
+                    .child(bold(fmt(n), 12.5).when(color == BLUE, |d| d.text_color(rgb(BLUE)))),
             )
         }
         let mut heading = row().h(px(52.)).px(px(19.)).flex_shrink_0().gap(px(10.));
@@ -305,10 +313,14 @@ impl Render for Poo {
             .child(
                 col()
                     .flex_1()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
                     .child(bold(links[self.page].0, 14.))
                     .child(label(
-                        format!("{} items · {}", ids.len(), self.status),
+                        format!(
+                            "{} {} · {}",
+                            ids.len(),
+                            if ids.len() == 1 { "item" } else { "items" },
+                            self.status
+                        ),
                         11.5,
                         GRAY,
                     )),
@@ -374,8 +386,8 @@ impl Render for Poo {
             body=body.child(col().gap_2().p_3().bg(rgb(CARD)).rounded_lg().child(label("Copy a question for your assistant with bucket totals only. No paths or files are shared.",12.,GRAY)).child(row().child(button(99,"Copy question",true).on_click(cx.listener(move|s,_,_,cx|{cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));s.ask=false;s.status="Question copied".into();cx.notify()})))));
         }
         if let Some(keys) = &self.review {
-            body=body.child(bold(format!("Clean {} permanently?",sum(keys)),19.)).child(label("Only files older than 30 days. Close package managers first. This cannot be undone.",13.,GRAY))
- .child(row().gap(px(8.)).child(button(1,"Cancel",false).on_click(cx.listener(|s,_,_,cx|{s.review=None;cx.notify()}))).child(button(2,"Clean permanently",true).on_click(cx.listener(|s,_,_,cx|s.refresh(true,cx)))));
+            body=body.child(bold(format!("Clean {} permanently?",sum(keys)),19.)).child(label(format!("Files last modified over {} days ago. Close package managers first. This bypasses the Recycle Bin.",self.days()),13.,GRAY))
+ .child(row().gap(px(8.)).child(button(1,"Cancel",false).on_click(cx.listener(|s,_,_,cx|{s.cancel();cx.notify()}))).child(button(2,"Clean permanently",true).on_click(cx.listener(|s,_,_,cx|s.refresh(true,cx)))));
             for &k in keys {
                 let i = &self.items[k];
                 body = body.child(
@@ -385,14 +397,15 @@ impl Render for Poo {
                         .rounded_lg()
                         .child(bold(
                             format!(
-                                "{} · {} files · {}",
+                                "{} · {} · {}",
                                 i.title,
-                                i.files.len(),
+                                file_count(i.files.len() as u64),
                                 fmt(i.eligible())
                             ),
                             14.,
                         ))
-                        .child(label(i.path.display().to_string(), 12., GRAY)),
+                        .child(label(i.path.display().to_string(), 12., GRAY))
+                        .child(label(reason(i.group, self.days()), 12., GRAY)),
                 )
             }
         } else {
@@ -408,14 +421,24 @@ impl Render for Poo {
                         },
                     )))
                     .child(
-                        button(1, format!("Clean {}…", fmt(ready)), true)
-                            .when(ready == 0 || self.busy, |d| d.opacity(0.45))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if ready > 0 && !s.busy {
-                                    s.review = Some(eligible.clone());
-                                    cx.notify()
-                                }
-                            })),
+                        button(
+                            1,
+                            if self.busy {
+                                "Scanning…".into()
+                            } else if ready == 0 {
+                                "Nothing to clean".into()
+                            } else {
+                                format!("Clean {}…", fmt(ready))
+                            },
+                            true,
+                        )
+                        .when(ready == 0 || self.busy, |d| d.opacity(0.45))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if ready > 0 && !s.busy {
+                                s.preview(&eligible);
+                                cx.notify()
+                            }
+                        })),
                     );
                 body = body.child(
                     col()
@@ -431,29 +454,29 @@ impl Render for Poo {
             }
             if self.page == 0 {
                 if self.plans {
-                    body = body.child(
-                        row()
-                            .gap_2()
-                            .child(button(90, "Logs only", false).on_click(cx.listener(
-                                |s, _, _, cx| {
-                                    s.page = 14;
-                                    s.plans = false;
-                                    cx.notify()
-                                },
-                            )))
-                            .child(button(91, "Package caches", false).on_click(cx.listener(
-                                |s, _, _, cx| {
-                                    s.page = 10;
-                                    s.plans = false;
-                                    cx.notify()
-                                },
-                            ))),
-                    )
+                    let mut plans = row().gap_2().child(label("Minimum age", 12., GRAY));
+                    for (id, days) in [30, 7].into_iter().enumerate() {
+                        plans = plans.child(
+                            button(90 + id, format!("{days} days"), self.days() == days)
+                                .when(self.busy, |d| d.opacity(0.4))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if !s.busy {
+                                        s.week = days == 7;
+                                        s.plans = false;
+                                        s.refresh(false, cx)
+                                    }
+                                })),
+                        );
+                    }
+                    body = body.child(plans);
                 }
                 body = body.child(
                     row()
                         .justify_between()
-                        .child(bold(format!("Not in use · {}", fmt(ready)), 14.))
+                        .child(bold(
+                            format!("Reclaimable · {}  ·  {}+ days", fmt(ready), self.days()),
+                            14.,
+                        ))
                         .child(
                             label("Browse all", 13., BLUE)
                                 .id("browse")
@@ -466,7 +489,7 @@ impl Render for Poo {
                 );
                 if ready == 0 && !self.busy {
                     body = body.child(label(
-                        "No npm logs or pip downloads older than 30 days.",
+                        format!("No eligible npm logs or pip / NuGet downloads older than {} days. Other files are protected.",self.days()),
                         12.,
                         GRAY,
                     ))
@@ -483,31 +506,22 @@ impl Render for Poo {
                     GRAY,
                 ))
             }
-            for (part, title) in [
-                "Nothing to redo",
-                "Downloads again when needed",
-                "Check first & kept",
-            ]
-            .iter()
-            .enumerate()
-            {
+            let mut groups = [8, 4, 1, 3, 5, 6, 2, 7, 0];
+            groups.sort_by_key(|&g| {
+                !ids.iter()
+                    .any(|&k| self.items[k].group == g && self.items[k].eligible() > 0)
+            });
+            for part in groups {
                 let keys: Vec<_> = ids
                     .iter()
                     .copied()
-                    .filter(|&k| {
-                        let i = &self.items[k];
-                        part == if i.eligible() == 0 {
-                            2
-                        } else if i.group == 8 {
-                            0
-                        } else {
-                            1
-                        }
-                    })
+                    .filter(|&k| self.items[k].group == part)
                     .collect();
                 if keys.is_empty() {
                     continue;
                 }
+                let expanded = self.expanded == Some(part);
+                let amount = sum(&keys);
                 let mut list = col()
                     .flex_shrink_0()
                     .rounded(px(12.))
@@ -517,27 +531,14 @@ impl Render for Poo {
                     let i = &self.items[k];
                     let (_, glyph, color) = GROUPS[i.group];
                     let path = i.path.clone();
-                    let detail = if self.page != 0 {
-                        i.path.display().to_string()
-                    } else if i.incomplete {
-                        "Partial scan · click to open folder".into()
-                    } else if part < 2 {
-                        format!("{} files older than 30 days", i.files.len())
-                    } else {
-                        format!(
-                            "{} files · {}",
-                            i.count,
-                            match i.group {
-                                1 => "Rebuildable output",
-                                2 => "Local models",
-                                3 => "Virtual disk · logical size",
-                                4 => "Package cache",
-                                6 => "Installed dependencies",
-                                7 => "Local checkouts",
-                                _ => "View only",
-                            }
-                        )
-                    };
+                    let detail = details(i);
+                    let show_path = self.page != 0 || expanded;
+                    let summary = format!(
+                        "{} total · {} eligible · {} kept",
+                        fmt(i.size),
+                        fmt(i.eligible()),
+                        fmt(i.size - i.eligible())
+                    );
                     list = list.child(
                         row()
                             .id(("file", k))
@@ -557,7 +558,13 @@ impl Render for Poo {
                                 row()
                                     .flex_1()
                                     .min_w_0()
-                                    .h(px(46.))
+                                    .h(px(if expanded {
+                                        90.
+                                    } else if show_path {
+                                        72.
+                                    } else {
+                                        53.
+                                    }))
                                     .when(k != keys[0], |d| {
                                         d.border_t_1().border_color(rgb(0xddddde))
                                     })
@@ -566,10 +573,23 @@ impl Render for Poo {
                                             .flex_1()
                                             .min_w_0()
                                             .child(label(i.title.clone(), 13., 0x222222).truncate())
-                                            .child(label(detail, 11., GRAY).truncate()),
+                                            .child(label(detail, 11., GRAY).truncate())
+                                            .when(expanded, |d| {
+                                                d.child(label(summary, 11., 0x404045))
+                                            })
+                                            .when(show_path, |d| {
+                                                d.child(
+                                                    label(i.path.display().to_string(), 11., GRAY)
+                                                        .truncate(),
+                                                )
+                                            }),
                                     )
                                     .child(label(
-                                        fmt(if part < 2 { i.eligible() } else { i.size }),
+                                        if i.eligible() > 0 {
+                                            format!("{} eligible", fmt(i.eligible()))
+                                        } else {
+                                            fmt(i.size)
+                                        },
                                         13.,
                                         GRAY,
                                     ))
@@ -593,32 +613,113 @@ impl Render for Poo {
                             })),
                     )
                 }
-                let mut section = row()
-                    .justify_between()
-                    .h(px(21.))
-                    .child(bold(*title, if part == 2 { 14. } else { 12. }));
-                if part < 2 {
-                    section = section.child(
-                        button(10 + part, format!("Clean {}…", fmt(sum(&keys))), false).on_click(
-                            cx.listener(move |s, _, _, cx| {
-                                if !s.busy {
-                                    s.review = Some(keys.clone());
-                                    cx.notify()
-                                }
-                            }),
-                        ),
+                let mut section = row().gap_2().child(bold(GROUPS[part].0, 13.).flex_1());
+                section = section.child(
+                    button(
+                        30 + part,
+                        if expanded { "Hide details" } else { "Review" },
+                        false,
                     )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.expanded = if expanded { None } else { Some(part) };
+                        cx.notify()
+                    })),
+                );
+                if amount > 0 {
+                    section = section.child(
+                        button(10 + part, format!("Clean {}…", fmt(amount)), false)
+                            .when(self.busy, |d| d.opacity(0.45))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.preview(&keys);
+                                cx.notify()
+                            })),
+                    );
                 }
-                body = body.child(col().flex_shrink_0().gap(px(6.)).child(section).child(list))
+                body = body.child(
+                    col()
+                        .flex_shrink_0()
+                        .gap(px(5.))
+                        .child(section)
+                        .child(label(reason(part, self.days()), 12., 0x626267))
+                        .child(list),
+                );
             }
         }
-        row()
+        col()
             .size_full()
             .font_family("Segoe UI")
-            .bg(rgb(0xffffff))
-            .when(!self.hidden, |d| d.child(side.h_full()))
-            .child(col().flex_1().min_w_0().h_full().child(heading).child(body))
+            .when(!window.is_fullscreen(), |root| {
+                root.child(titlebar(window, self.hidden))
+            })
+            .child(
+                row()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(rgb(0xffffff))
+                    .when(!self.hidden, |d| d.child(side.h_full()))
+                    .child(col().flex_1().min_w_0().h_full().child(heading).child(body)),
+            )
     }
+}
+fn titlebar(window: &Window, hidden: bool) -> Stateful<Div> {
+    let control = |id: &'static str, glyph: &'static str, area: WindowControlArea| {
+        let close = area == WindowControlArea::Close;
+        row()
+            .id(id)
+            .occlude()
+            .w(px(46.))
+            .h_full()
+            .justify_center()
+            .text_color(rgb(0x383838))
+            .hover(move |style| {
+                if close {
+                    style.bg(rgb(0xe81123)).text_color(rgb(0xffffff))
+                } else {
+                    style.bg(rgb(0xe6e6e6))
+                }
+            })
+            .window_control_area(area)
+            .child(
+                div()
+                    .font_family("Segoe Fluent Icons")
+                    .text_size(px(10.))
+                    .line_height(px(10.))
+                    .child(glyph),
+            )
+    };
+    row()
+        .id("titlebar")
+        .h(px(32.))
+        .flex_shrink_0()
+        .bg(rgb(0xffffff))
+        .window_control_area(WindowControlArea::Drag)
+        .when(!hidden, |bar| {
+            bar.child(
+                div()
+                    .w(px(270.))
+                    .h_full()
+                    .bg(rgb(0xedecec))
+                    .border_r_1()
+                    .border_color(rgb(0xd5d5d5)),
+            )
+        })
+        .child(div().flex_1())
+        .child(control(
+            "window-minimize",
+            "\u{e921}",
+            WindowControlArea::Min,
+        ))
+        .child(if window.is_maximized() {
+            control("window-restore", "\u{e923}", WindowControlArea::Max)
+        } else {
+            control("window-maximize", "\u{e922}", WindowControlArea::Max)
+        })
+        .child(control(
+            "window-close",
+            "\u{e8bb}",
+            WindowControlArea::Close,
+        ))
 }
 fn main() {
     gpui_platform::application().run(|cx| {
@@ -651,4 +752,44 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+fn reason(group: usize, days: u64) -> String {
+    match group {
+0=>"Shaders rebuild on launch. Active graphics caches are protected.",
+1=>"Builds regenerate output, but these folders can also contain custom files. Review only.",
+2=>"Removing models can require large downloads or lose local changes. Review only.",
+3=>"Virtual disks can hold databases and volumes. Logical size only. Review in Docker.",
+4=>return format!("Only pip and NuGet HTTP files older than {days} days qualify. Packages download again as needed."),
+5=>"Downloads and backups may be your only copy. Review manually before deleting.",
+6=>"Dependencies may contain local changes. Check the project before reinstalling.",
+7=>"Worktrees can contain uncommitted edits. Review them in Git.",
+_=>return format!("Only npm logs older than {days} days qualify. Temp files and crash dumps stay in place.")
+}.into()
+}
+fn file_count(n: u64) -> String {
+    if n == 1 {
+        "1 file".into()
+    } else {
+        format!("{n} files")
+    }
+}
+fn details(i: &Item) -> String {
+    let mut text = format!("{} · Last used unknown", file_count(i.count));
+    if i.incomplete {
+        return format!("Partial scan · {text}");
+    }
+    if let Some(t) = i.modified {
+        let dt: chrono::DateTime<chrono::Local> = t.into();
+        let age = match t.elapsed().map(|d| d.as_secs() / 86400) {
+            Ok(0) => "under 24h ago".into(),
+            Ok(1) => "1 day ago".into(),
+            Ok(n) => format!("{n} days ago"),
+            Err(_) => "future date".into(),
+        };
+        text.push_str(&format!(
+            " · Last modified {age} ({})",
+            dt.format("%Y-%m-%d %H:%M")
+        ));
+    }
+    text
 }

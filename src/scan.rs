@@ -30,6 +30,7 @@ pub struct Item {
     pub files: Vec<File>,
     pub incomplete: bool,
     pub count: u64,
+    pub modified: Option<SystemTime>,
 }
 impl Item {
     pub fn eligible(&self) -> u64 {
@@ -42,7 +43,21 @@ fn plain(p: &Path) -> bool {
 fn allowed(root: &Path, p: &Path) -> bool {
     p.starts_with(root) && p.ancestors().filter(|a| a.parent().is_some()).all(plain)
 }
-fn walk(i: &mut Item, p: &Path, clean: bool) {
+fn candidate(title: &str, path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    match title {
+        "npm logs" => name.ends_with(".log"),
+        "NuGet HTTP cache" => name.ends_with(".dat"),
+        "pip HTTP cache" | "Legacy pip HTTP cache" => {
+            let key = name.strip_suffix(".body").unwrap_or(name);
+            key.len() == 56 && key.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        _ => false,
+    }
+}
+fn walk(i: &mut Item, p: &Path, clean: bool, days: u64) {
     let Ok(dir) = fs::read_dir(p) else {
         i.incomplete = true;
         return;
@@ -60,16 +75,18 @@ fn walk(i: &mut Item, p: &Path, clean: bool) {
             continue;
         }
         if m.is_dir() {
-            walk(i, &e.path(), clean)
+            walk(i, &e.path(), clean, days)
         } else if m.is_file() {
             i.count += 1;
             i.size += m.len();
+            i.modified = i.modified.max(m.modified().ok());
             if clean
+                && candidate(&i.title, &e.path())
                 && m.len() > 0
                 && let Ok(modified) = m.modified()
                 && modified
                     .elapsed()
-                    .is_ok_and(|d| d > Duration::from_secs(30 * 86400))
+                    .is_ok_and(|d| d > Duration::from_secs(days * 86400))
             {
                 i.files.push(File {
                     path: e.path(),
@@ -117,7 +134,7 @@ fn normalizes_explorer_paths() {
     }
 }
 
-pub fn scan(mut emit: impl FnMut(Item)) {
+pub fn scan(days: u64, mut emit: impl FnMut(Item)) {
     let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
         return;
     };
@@ -135,7 +152,10 @@ pub fn scan(mut emit: impl FnMut(Item)) {
             path: path.clone(),
             ..Default::default()
         };
-        walk(&mut i, &path, clean);
+        walk(&mut i, &path, clean, days);
+        if i.incomplete {
+            i.files.clear();
+        }
         if i.size > 0 || i.incomplete {
             emit(i)
         }
@@ -147,7 +167,7 @@ pub fn scan(mut emit: impl FnMut(Item)) {
         ("Legacy pip HTTP cache", 4, "pip/Cache/http", true),
         ("npm cache", 4, "npm-cache/_cacache", false),
         ("uv cache", 4, "uv/cache", false),
-        ("NuGet HTTP cache", 4, "NuGet/v3-cache", false),
+        ("NuGet HTTP cache", 4, "NuGet/v3-cache", true),
         ("pnpm store", 4, "pnpm/store", false),
         ("Docker Desktop", 3, "Docker/wsl", false),
         ("Windows shader cache", 0, "D3DSCache", false),
@@ -187,8 +207,11 @@ fn guarded_cleanup() {
     fs::create_dir(&dir).unwrap();
     let p = dir.join("test.log");
     fs::write(&p, "old").unwrap();
-    let mut i = Item::default();
-    walk(&mut i, &dir, true);
+    let mut i = Item {
+        title: "npm logs".into(),
+        ..Default::default()
+    };
+    walk(&mut i, &dir, true, 30);
     assert_eq!(i.eligible(), 0);
     let mut f = File {
         path: p.clone(),
@@ -201,5 +224,101 @@ fn guarded_cleanup() {
     f.size = 7;
     f.modified = fs::metadata(&p).unwrap().modified().unwrap();
     assert_eq!(clean(vec![(dir.clone(), vec![f])]), 0);
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn cleanup_plan_respects_cutoff_and_scope() {
+    let dir = std::env::temp_dir().join(format!("poo-plan-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let old = dir.join("old.log");
+    let kept = dir.join("manual.txt");
+    for path in [&old, &kept] {
+        fs::write(path, b"data").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(14 * 86400))
+            .unwrap();
+    }
+    let mut item = Item {
+        title: "npm logs".into(),
+        ..Default::default()
+    };
+    walk(&mut item, &dir, true, 30);
+    assert_eq!(item.eligible(), 0);
+    assert!(item.modified.is_some());
+    walk(&mut item, &dir, true, 7);
+    assert_eq!(item.eligible(), 4);
+    assert_eq!(clean(vec![(dir.clone(), item.files)]), 0);
+    assert!(!old.exists());
+    assert!(kept.exists());
+    fs::remove_file(kept).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn cache_rules_exclude_unrelated_files() {
+    for title in [
+        "NuGet HTTP cache",
+        "pip HTTP cache",
+        "npm logs",
+        "Downloads",
+    ] {
+        assert!(!candidate(title, Path::new("notes.txt")));
+    }
+    assert!(candidate(
+        "pip HTTP cache",
+        Path::new(&format!("{}.body", "a".repeat(56)))
+    ));
+    assert!(candidate("NuGet HTTP cache", Path::new("list.dat")));
+}
+
+#[test]
+fn preview_and_cancel_preserve_files() {
+    let mut app = crate::Poo::default();
+    let dir = std::env::temp_dir().join(format!("poo-review-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for (name, title, group) in [
+        ("example.log", "npm logs", 8),
+        ("example.dat", "NuGet HTTP cache", 4),
+        ("protected.txt", "Downloads", 5),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, b"test").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(45 * 86400))
+            .unwrap();
+        let mut item = Item {
+            title: title.into(),
+            group,
+            path: dir.clone(),
+            ..Default::default()
+        };
+        walk(&mut item, &dir, true, 30);
+        app.items.push(item);
+    }
+    app.busy = true;
+    app.preview(&[0]);
+    assert!(app.review.is_none());
+    app.busy = false;
+    app.preview(&[2]);
+    assert!(app.review.is_none());
+    app.preview(&[0, 1, 2]);
+    assert_eq!(app.review, Some(vec![0, 1]));
+    app.cancel();
+    assert!(app.review.is_none());
+    app.preview(&[1]);
+    assert_eq!(app.review, Some(vec![1]));
+    assert_eq!(app.items.iter().map(Item::eligible).sum::<u64>(), 8);
+    for name in ["example.log", "example.dat", "protected.txt"] {
+        let path = dir.join(name);
+        assert_eq!(fs::read(&path).unwrap(), b"test");
+        fs::remove_file(path).unwrap();
+    }
     fs::remove_dir(dir).unwrap();
 }
