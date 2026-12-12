@@ -8,6 +8,7 @@ async-channel = "2.5"
 gpui = "0.3.0"
 fs2 = "0.4"
 gpui_platform = "0.3.0"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 
 [profile.dev]
 debug = 0
