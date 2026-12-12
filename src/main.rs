@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod docker;
 mod scan;
 use gpui::{prelude::*, *};
 use scan::{GROUPS, Item};
@@ -29,30 +30,34 @@ fn icon(t: &'static str, c: u32) -> Div {
 fn fmt(n: u64) -> String {
     if n >= 1_000_000_000 {
         format!("{:.2} GB", n as f64 / 1e9)
-    } else if n > 0 && n < 1_000_000 {
+    } else if n < 1000 {
+        format!("{n} B")
+    } else if n < 1_000_000 {
         format!("{} KB", n.div_ceil(1000))
-    } else if n == 0 {
-        "0 B".into()
     } else {
         format!("{:.1} MB", n as f64 / 1e6)
     }
 }
-fn button(id: usize, t: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
-    row()
-        .id(("btn", id))
-        .cursor_pointer()
-        .rounded(px(6.))
-        .h(px(24.))
-        .px(px(11.))
-        .bg(rgb(if primary { BLUE } else { 0xe9e9ea }))
-        .hover(|s| s.opacity(0.75))
-        .child(label(t, 13., if primary { 0xffffff } else { 0x252525 }))
+fn chevron(open: bool) -> Div {
+    row().justify_center().size(px(12.)).ml(px(7.)).child(
+        div()
+            .font_family("Segoe Fluent Icons")
+            .text_size(px(10.))
+            .line_height(px(10.))
+            .child(if open { "\u{e70e}" } else { "\u{e70d}" }),
+    )
 }
 #[derive(Default)]
 struct Poo {
+    keyboard: Option<FocusHandle>,
     items: Vec<Item>,
     page: usize,
     busy: bool,
+    pressed: Option<(usize, std::time::Instant)>,
+    manifest_page: usize,
+    docker_status: String,
+    docker_busy: bool,
+    report: String,
     week: bool,
     expanded: Option<usize>,
     ask: bool,
@@ -64,8 +69,88 @@ struct Poo {
     total: u64,
 }
 impl Poo {
+    fn feedback(
+        &self,
+        cx: &Context<Self>,
+        d: Stateful<Div>,
+        id: usize,
+        primary: bool,
+        enabled: bool,
+    ) -> Stateful<Div> {
+        if !enabled {
+            return d.opacity(0.48);
+        }
+        let down = rgb(if primary { 0x00479a } else { 0xb2c9e6 });
+        let hover = rgb(if primary { 0x0065da } else { 0xd6e5f7 });
+        let pressed = self.pressed.is_some_and(|(key, _)| key == id);
+        d.cursor_pointer()
+            .relative()
+            .shadow_sm()
+            .hover(move |s| s.bg(if pressed { down } else { hover }))
+            .when(pressed, |s| s.top(px(1.)).bg(down).shadow_none())
+            .active(move |s| s.top(px(1.)).bg(down).shadow_none())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, _, _, cx| {
+                    let token = (id, std::time::Instant::now());
+                    s.pressed = Some(token);
+                    cx.notify();
+                    let delay = cx
+                        .background_executor()
+                        .timer(std::time::Duration::from_millis(155));
+                    cx.spawn(async move |this, cx| {
+                        delay.await;
+                        let _ = this.update(cx, |s, cx| {
+                            if s.pressed == Some(token) {
+                                s.pressed = None;
+                                cx.notify()
+                            }
+                        });
+                    })
+                    .detach();
+                }),
+            )
+    }
+    fn button(
+        &self,
+        cx: &Context<Self>,
+        id: usize,
+        t: impl Into<SharedString>,
+        primary: bool,
+        enabled: bool,
+    ) -> Stateful<Div> {
+        let d = row()
+            .id(("btn", id))
+            .rounded(px(6.))
+            .h(px(26.))
+            .px(px(11.))
+            .border_1()
+            .border_color(rgb(if primary { 0x006be0 } else { 0xd4d6da }))
+            .bg(rgb(if primary { BLUE } else { 0xf0f1f3 }))
+            .child(label(t, 13., if primary { 0xffffff } else { 0x252525 }));
+        self.feedback(cx, d, id, primary, enabled)
+    }
+
     fn days(&self) -> u64 {
         if self.week { 7 } else { 30 }
+    }
+    fn inspect_docker(&mut self, cx: &mut Context<Self>) {
+        if self.docker_busy || std::env::var_os("POO_WINDOW_TEST").is_some() {
+            return;
+        }
+        self.docker_busy = true;
+        self.docker_status = "Reading Docker Desktop usage…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async { docker::usage() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.docker_busy = false;
+                s.docker_status = result;
+                cx.notify()
+            });
+        })
+        .detach();
     }
     fn cancel(&mut self) {
         self.review = None;
@@ -79,6 +164,7 @@ impl Poo {
             .copied()
             .filter(|&k| self.items[k].eligible() > 0)
             .collect();
+        self.manifest_page = 0;
         self.review = (!selected.is_empty()).then_some(selected);
     }
 
@@ -102,6 +188,7 @@ impl Poo {
         }
         .into();
         cx.notify();
+        self.report.clear();
         self.items.clear();
         let drive = std::env::var_os("USERPROFILE").unwrap_or_default();
         self.free = fs2::available_space(&drive).unwrap_or(0);
@@ -109,14 +196,30 @@ impl Poo {
         let (tx, rx) = async_channel::unbounded();
         let days = self.days();
         let task = cx.background_executor().spawn(async move {
-            let skipped = scan::clean(plan);
+            let count: usize = plan.iter().map(|(_, files)| files.len()).sum();
+            let before = fs2::available_space(&drive).ok();
+            let skipped = scan::clean(plan, days);
+            let report = if delete {
+                let delta = before
+                    .zip(fs2::available_space(&drive).ok())
+                    .map(|(a, b)| {
+                        format!("{}{}", if b >= a { "+" } else { "−" }, fmt(a.abs_diff(b)))
+                    })
+                    .unwrap_or_else(|| "unavailable".into());
+                format!(
+                    "{} removed · {skipped} skipped · Observed change in free space {delta}",
+                    count - skipped
+                )
+            } else {
+                String::new()
+            };
             scan::scan(days, |i| {
                 let _ = tx.try_send(i);
             });
             drop(tx);
             let drive = std::env::var_os("USERPROFILE").unwrap_or_default();
             (
-                skipped,
+                report,
                 fs2::available_space(&drive).unwrap_or(0),
                 fs2::total_space(&drive).unwrap_or(0),
             )
@@ -134,14 +237,15 @@ impl Poo {
                     return;
                 }
             }
-            let (skipped, free, total) = task.await;
+            let (report, free, total) = task.await;
             let _ = this.update(cx, |s, cx| {
                 s.items.sort_by_key(|i| std::cmp::Reverse(i.size));
                 s.free = free;
                 s.total = total;
                 s.busy = false;
+                s.report = report;
                 s.status = if delete {
-                    format!("Cleanup finished · {skipped} skipped")
+                    "Cleanup finished".into()
                 } else {
                     "Scan complete".into()
                 };
@@ -178,6 +282,7 @@ impl Render for Poo {
             .border_color(rgb(0xd4d4d4))
             .bg(rgb(0xfafafa))
             .cursor_pointer()
+            .map(|d| self.feedback(cx, d, 72, false, true))
             .child(icon("\u{e8a1}", 0x222222).w_auto())
             .on_click(cx.listener(|s, _, _, cx| {
                 s.hidden = !s.hidden;
@@ -328,7 +433,8 @@ impl Render for Poo {
             .child(
                 row()
                     .id("refresh")
-                    .cursor_pointer()
+                    .bg(rgb(0xffffff))
+                    .map(|d| self.feedback(cx, d, 71, false, !self.busy))
                     .rounded_full()
                     .border_1()
                     .border_color(rgb(0xe1e1e1))
@@ -340,22 +446,29 @@ impl Render for Poo {
         heading = heading.child(
             row()
                 .id("ask")
+                .bg(rgb(0xffffff))
                 .rounded_full()
                 .h(px(37.))
                 .px(px(10.))
                 .border_1()
                 .border_color(rgb(0xe1e1e1))
                 .cursor_pointer()
-                .child(label("✦  Ask ⌄", 13., 0x222222))
+                .when(self.ask, |d| d.bg(rgb(0xe1eeff)))
+                .map(|d| self.feedback(cx, d, 70, false, true))
+                .child(label("✦  Ask", 13., 0x222222))
+                .child(chevron(self.ask))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.ask = !s.ask;
+                    s.plans = false;
                     cx.notify()
                 })),
         );
         let mut body = col()
             .id((
                 "body",
-                self.page + if self.review.is_some() { 20 } else { 0 },
+                self.page
+                    + if self.ask { 40 } else { 0 }
+                    + if self.review.is_some() { 20 } else { 0 },
             ))
             .flex_1()
             .min_h_0()
@@ -364,6 +477,9 @@ impl Render for Poo {
             .pt(px(16.))
             .pb(px(25.))
             .gap(px(14.));
+        if !self.report.is_empty() {
+            body = body.child(bold(self.report.clone(), 13.))
+        }
         if self.ask {
             let prompt = format!(
                 "Which of these Windows storage categories should I review first? Explain risks before suggesting changes. Free space {}. {}",
@@ -383,11 +499,11 @@ impl Render for Poo {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            body=body.child(col().gap_2().p_3().bg(rgb(CARD)).rounded_lg().child(label("Copy a question for your assistant with bucket totals only. No paths or files are shared.",12.,GRAY)).child(row().child(button(99,"Copy question",true).on_click(cx.listener(move|s,_,_,cx|{cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));s.ask=false;s.status="Question copied".into();cx.notify()})))));
+            body=body.child(col().gap_2().p_3().bg(rgb(CARD)).rounded_lg().child(label("Copy a question for your assistant with bucket totals only. No paths or files are shared.",12.,GRAY)).child(row().child(self.button(cx,99,"Copy question",true,true).on_click(cx.listener(move|s,_,_,cx|{if std::env::var_os("POO_WINDOW_TEST").is_none(){cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));}s.ask=false;s.status="Question copied".into();cx.notify()})))));
         }
         if let Some(keys) = &self.review {
-            body=body.child(bold(format!("Clean {} permanently?",sum(keys)),19.)).child(label(format!("Files last modified over {} days ago. Close package managers first. This bypasses the Recycle Bin.",self.days()),13.,GRAY))
- .child(row().gap(px(8.)).child(button(1,"Cancel",false).on_click(cx.listener(|s,_,_,cx|{s.cancel();cx.notify()}))).child(button(2,"Clean permanently",true).on_click(cx.listener(|s,_,_,cx|s.refresh(true,cx)))));
+            body=body.child(bold(format!("Clean {} permanently?",fmt(sum(keys))),19.)).child(label(format!("Files last modified over {} days ago. Stop builds and package managers first. This bypasses the Recycle Bin.",self.days()),13.,GRAY))
+ .child(row().gap(px(8.)).child(self.button(cx,3,"Cancel",false,true).on_click(cx.listener(|s,_,_,cx|{s.cancel();cx.notify()}))).child(self.button(cx,2,"Clean permanently",true,true).on_click(cx.listener(|s,_,_,cx|s.refresh(true,cx)))));
             for &k in keys {
                 let i = &self.items[k];
                 body = body.child(
@@ -408,20 +524,74 @@ impl Render for Poo {
                         .child(label(reason(i.group, self.days()), 12., GRAY)),
                 )
             }
+            let total: usize = keys.iter().map(|&k| self.items[k].files.len()).sum();
+            let page = self.manifest_page;
+            let pages = total.div_ceil(20);
+            let mut nav = row().gap_2().child(
+                bold(
+                    format!("Files to remove · Page {} of {pages}", page + 1),
+                    13.,
+                )
+                .flex_1(),
+            );
+            if page > 0 {
+                nav = nav.child(
+                    self.button(cx, 80, "Previous", false, true)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.manifest_page = page - 1;
+                            cx.notify()
+                        })),
+                )
+            }
+            if page + 1 < pages {
+                nav = nav.child(
+                    self.button(cx, 81, "Next", false, true)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.manifest_page = page + 1;
+                            cx.notify()
+                        })),
+                )
+            }
+            body = body.child(nav);
+            for file in keys
+                .iter()
+                .flat_map(|&k| &self.items[k].files)
+                .skip(page * 20)
+                .take(20)
+            {
+                body = body.child(
+                    col().flex_shrink_0().child(
+                        label(
+                            format!("{} · {}", fmt(file.size), file.path.display()),
+                            12.,
+                            0x383838,
+                        )
+                        .whitespace_normal(),
+                    ),
+                );
+            }
         } else {
             if self.page == 0 {
                 let head = row()
                     .gap(px(7.))
                     .child(bold(format!("{} free", fmt(self.free)), 17.))
                     .child(label(format!("of {}", fmt(self.total)), 12., GRAY).flex_1())
-                    .child(button(0, "More plans    ⌄", false).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.plans = !s.plans;
-                            cx.notify()
-                        },
-                    )))
                     .child(
-                        button(
+                        self.button(cx, 0, "More plans", false, true)
+                            .when(
+                                self.plans && !self.pressed.is_some_and(|(id, _)| id == 0),
+                                |d| d.bg(rgb(0xd7eaff)),
+                            )
+                            .child(chevron(self.plans))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.plans = !s.plans;
+                                s.ask = false;
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        self.button(
+                            cx,
                             1,
                             if self.busy {
                                 "Scanning…".into()
@@ -430,9 +600,9 @@ impl Render for Poo {
                             } else {
                                 format!("Clean {}…", fmt(ready))
                             },
-                            true,
+                            ready > 0 && !self.busy,
+                            ready > 0 && !self.busy,
                         )
-                        .when(ready == 0 || self.busy, |d| d.opacity(0.45))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if ready > 0 && !s.busy {
                                 s.preview(&eligible);
@@ -457,15 +627,22 @@ impl Render for Poo {
                     let mut plans = row().gap_2().child(label("Minimum age", 12., GRAY));
                     for (id, days) in [30, 7].into_iter().enumerate() {
                         plans = plans.child(
-                            button(90 + id, format!("{days} days"), self.days() == days)
-                                .when(self.busy, |d| d.opacity(0.4))
-                                .on_click(cx.listener(move |s, _, _, cx| {
+                            self.button(
+                                cx,
+                                90 + id,
+                                format!("{days} days"),
+                                self.days() == days,
+                                !self.busy,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| {
                                     if !s.busy {
                                         s.week = days == 7;
                                         s.plans = false;
                                         s.refresh(false, cx)
                                     }
-                                })),
+                                },
+                            )),
                         );
                     }
                     body = body.child(plans);
@@ -489,7 +666,7 @@ impl Render for Poo {
                 );
                 if ready == 0 && !self.busy {
                     body = body.child(label(
-                        format!("No eligible npm logs or pip / NuGet downloads older than {} days. Other files are protected.",self.days()),
+                        format!("No eligible build, cache or temporary files older than {} days. Other files are protected.",self.days()),
                         12.,
                         GRAY,
                     ))
@@ -542,6 +719,7 @@ impl Render for Poo {
                     list = list.child(
                         row()
                             .id(("file", k))
+                            .active(|d| d.bg(rgb(0xd8e8fb)))
                             .cursor_pointer()
                             .hover(|d| d.bg(rgb(0xeeeeef)))
                             .px(px(10.))
@@ -601,6 +779,9 @@ impl Render for Poo {
                                     ),
                             )
                             .on_click(cx.listener(move |s, _, _, cx| {
+                                if std::env::var_os("POO_WINDOW_TEST").is_some() {
+                                    return;
+                                }
                                 if !path.is_dir()
                                     || std::process::Command::new("explorer.exe")
                                         .arg(&path)
@@ -614,11 +795,29 @@ impl Render for Poo {
                     )
                 }
                 let mut section = row().gap_2().child(bold(GROUPS[part].0, 13.).flex_1());
+                if part == 3 {
+                    section = section.child(
+                        self.button(
+                            cx,
+                            76,
+                            if self.docker_busy {
+                                "Reading…"
+                            } else {
+                                "Inspect Docker"
+                            },
+                            false,
+                            !self.docker_busy,
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| s.inspect_docker(cx))),
+                    );
+                }
                 section = section.child(
-                    button(
+                    self.button(
+                        cx,
                         30 + part,
                         if expanded { "Hide details" } else { "Review" },
                         false,
+                        true,
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.expanded = if expanded { None } else { Some(part) };
@@ -627,12 +826,17 @@ impl Render for Poo {
                 );
                 if amount > 0 {
                     section = section.child(
-                        button(10 + part, format!("Clean {}…", fmt(amount)), false)
-                            .when(self.busy, |d| d.opacity(0.45))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.preview(&keys);
-                                cx.notify()
-                            })),
+                        self.button(
+                            cx,
+                            10 + part,
+                            format!("Clean {}…", fmt(amount)),
+                            false,
+                            !self.busy,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.preview(&keys);
+                            cx.notify()
+                        })),
                     );
                 }
                 body = body.child(
@@ -641,6 +845,9 @@ impl Render for Poo {
                         .gap(px(5.))
                         .child(section)
                         .child(label(reason(part, self.days()), 12., 0x626267))
+                        .when(part == 3 && !self.docker_status.is_empty(), |d| {
+                            d.child(label(self.docker_status.clone(), 12., 0x234769))
+                        })
                         .child(list),
                 );
             }
@@ -648,6 +855,21 @@ impl Render for Poo {
         col()
             .size_full()
             .font_family("Segoe UI")
+            .when_some(self.keyboard.as_ref(), |root, focus| {
+                root.track_focus(focus)
+            })
+            .on_key_down(cx.listener(|s, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    if s.ask || s.plans {
+                        s.ask = false;
+                        s.plans = false;
+                    } else {
+                        s.cancel();
+                        s.expanded = None;
+                    }
+                    cx.notify();
+                }
+            }))
             .when(!window.is_fullscreen(), |root| {
                 root.child(titlebar(window, self.hidden))
             })
@@ -722,7 +944,26 @@ fn titlebar(window: &Window, hidden: bool) -> Stateful<Div> {
         ))
 }
 fn main() {
-    gpui_platform::application().run(|cx| {
+    let background = std::env::var_os("POO_WINDOW_TEST").is_some();
+    if background {
+        let Some(profile) = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
+            return;
+        };
+        if !profile.is_absolute()
+            || !profile.ends_with("fixture")
+            || local != profile.join("AppData/Local")
+            || !profile
+                .parent()
+                .and_then(std::path::Path::parent)
+                .is_some_and(|p| p.ends_with("target/ui-tests"))
+        {
+            return;
+        }
+    }
+    gpui_platform::application().run(move |cx| {
         let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -732,38 +973,48 @@ fn main() {
         .detach();
         cx.open_window(
             WindowOptions {
+                focus: !background,
+                show: !background,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Poo".into()),
+                    title: Some(if background { "Poo UI Test" } else { "Poo" }.into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(850.), px(480.))),
                 ..Default::default()
             },
-            |_, cx| {
+            |window, cx| {
                 cx.new(|cx| {
-                    let mut s = Poo::default();
+                    // GPUI event routing only. Never activate the Windows test HWND.
+                    let keyboard = cx.focus_handle();
+                    window.focus(&keyboard, cx);
+                    let mut s = Poo {
+                        keyboard: Some(keyboard),
+                        ..Default::default()
+                    };
                     s.refresh(false, cx);
                     s
                 })
             },
         )
         .detach_and_log_err(cx);
-        cx.activate(true);
+        if !background {
+            cx.activate(true);
+        }
     });
 }
 fn reason(group: usize, days: u64) -> String {
     match group {
 0=>"Shaders rebuild on launch. Active graphics caches are protected.",
-1=>"Builds regenerate output, but these folders can also contain custom files. Review only.",
+1=>return format!("Only Rust incremental files in idle builds older than {days} days. The next build may take longer."),
 2=>"Removing models can require large downloads or lose local changes. Review only.",
-3=>"Virtual disks can hold databases and volumes. Logical size only. Review in Docker.",
-4=>return format!("Only pip and NuGet HTTP files older than {days} days qualify. Packages download again as needed."),
+3=>"Allocated disk space. Volumes and databases stay protected. Inspection is read-only.",
+4=>return format!("pip wheels and HTTP caches over {days} days old may need downloading or rebuilding."),
 5=>"Downloads and backups may be your only copy. Review manually before deleting.",
 6=>"Dependencies may contain local changes. Check the project before reinstalling.",
 7=>"Worktrees can contain uncommitted edits. Review them in Git.",
-_=>return format!("Only npm logs older than {days} days qualify. Temp files and crash dumps stay in place.")
+_=>return format!("Only npm logs and Rust scratch objects older than {days} days qualify. Crash dumps stay protected.")
 }.into()
 }
 fn file_count(n: u64) -> String {
@@ -775,6 +1026,9 @@ fn file_count(n: u64) -> String {
 }
 fn details(i: &Item) -> String {
     let mut text = format!("{} · Last used unknown", file_count(i.count));
+    if let Some(n) = i.logical_disk {
+        text = format!("{} logical · {text}", fmt(n))
+    }
     if i.incomplete {
         return format!("Partial scan · {text}");
     }
