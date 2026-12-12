@@ -37,22 +37,21 @@ fn fmt(n: u64) -> String {
         format!("{:.1} MB", n as f64 / 1e6)
     }
 }
-fn button(id: usize, t: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
-    row()
-        .id(("btn", id))
-        .cursor_pointer()
-        .rounded(px(6.))
-        .h(px(24.))
-        .px(px(11.))
-        .bg(rgb(if primary { BLUE } else { 0xe9e9ea }))
-        .hover(|s| s.opacity(0.75))
-        .child(label(t, 13., if primary { 0xffffff } else { 0x252525 }))
+fn chevron(open: bool) -> Div {
+    row().justify_center().size(px(12.)).ml(px(7.)).child(
+        div()
+            .font_family("Segoe Fluent Icons")
+            .text_size(px(10.))
+            .line_height(px(10.))
+            .child(if open { "\u{e70e}" } else { "\u{e70d}" }),
+    )
 }
 #[derive(Default)]
 struct Poo {
     items: Vec<Item>,
     page: usize,
     busy: bool,
+    pressed: Option<(usize, std::time::Instant)>,
     week: bool,
     expanded: Option<usize>,
     ask: bool,
@@ -64,6 +63,68 @@ struct Poo {
     total: u64,
 }
 impl Poo {
+    fn feedback(
+        &self,
+        cx: &Context<Self>,
+        d: Stateful<Div>,
+        id: usize,
+        primary: bool,
+        enabled: bool,
+    ) -> Stateful<Div> {
+        if !enabled {
+            return d.opacity(0.48);
+        }
+        let down = rgb(if primary { 0x00479a } else { 0xb2c9e6 });
+        let hover = rgb(if primary { 0x0065da } else { 0xd6e5f7 });
+        let pressed = self.pressed.is_some_and(|(key, _)| key == id);
+        d.cursor_pointer()
+            .relative()
+            .shadow_sm()
+            .hover(move |s| s.bg(if pressed { down } else { hover }))
+            .when(pressed, |s| s.top(px(1.)).bg(down).shadow_none())
+            .active(move |s| s.top(px(1.)).bg(down).shadow_none())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, _, _, cx| {
+                    let token = (id, std::time::Instant::now());
+                    s.pressed = Some(token);
+                    cx.notify();
+                    let delay = cx
+                        .background_executor()
+                        .timer(std::time::Duration::from_millis(155));
+                    cx.spawn(async move |this, cx| {
+                        delay.await;
+                        let _ = this.update(cx, |s, cx| {
+                            if s.pressed == Some(token) {
+                                s.pressed = None;
+                                cx.notify()
+                            }
+                        });
+                    })
+                    .detach();
+                }),
+            )
+    }
+    fn button(
+        &self,
+        cx: &Context<Self>,
+        id: usize,
+        t: impl Into<SharedString>,
+        primary: bool,
+        enabled: bool,
+    ) -> Stateful<Div> {
+        let d = row()
+            .id(("btn", id))
+            .rounded(px(6.))
+            .h(px(26.))
+            .px(px(11.))
+            .border_1()
+            .border_color(rgb(if primary { 0x006be0 } else { 0xd4d6da }))
+            .bg(rgb(if primary { BLUE } else { 0xf0f1f3 }))
+            .child(label(t, 13., if primary { 0xffffff } else { 0x252525 }));
+        self.feedback(cx, d, id, primary, enabled)
+    }
+
     fn days(&self) -> u64 {
         if self.week { 7 } else { 30 }
     }
@@ -171,6 +232,7 @@ impl Render for Poo {
             .px(px(10.));
         let toggle = row()
             .id("sidebar")
+            .map(|d| self.feedback(cx, d, 72, false, true))
             .size(px(36.))
             .justify_center()
             .rounded_full()
@@ -328,6 +390,7 @@ impl Render for Poo {
             .child(
                 row()
                     .id("refresh")
+                    .map(|d| self.feedback(cx, d, 71, false, !self.busy))
                     .cursor_pointer()
                     .rounded_full()
                     .border_1()
@@ -340,22 +403,28 @@ impl Render for Poo {
         heading = heading.child(
             row()
                 .id("ask")
+                .map(|d| self.feedback(cx, d, 70, false, true))
                 .rounded_full()
                 .h(px(37.))
                 .px(px(10.))
                 .border_1()
                 .border_color(rgb(0xe1e1e1))
                 .cursor_pointer()
-                .child(label("✦  Ask ⌄", 13., 0x222222))
+                .when(self.ask, |d| d.bg(rgb(0xe1eeff)))
+                .child(label("✦  Ask", 13., 0x222222))
+                .child(chevron(self.ask))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.ask = !s.ask;
+                    s.plans = false;
                     cx.notify()
                 })),
         );
         let mut body = col()
             .id((
                 "body",
-                self.page + if self.review.is_some() { 20 } else { 0 },
+                self.page
+                    + if self.ask { 40 } else { 0 }
+                    + if self.review.is_some() { 20 } else { 0 },
             ))
             .flex_1()
             .min_h_0()
@@ -383,11 +452,11 @@ impl Render for Poo {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            body=body.child(col().gap_2().p_3().bg(rgb(CARD)).rounded_lg().child(label("Copy a question for your assistant with bucket totals only. No paths or files are shared.",12.,GRAY)).child(row().child(button(99,"Copy question",true).on_click(cx.listener(move|s,_,_,cx|{cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));s.ask=false;s.status="Question copied".into();cx.notify()})))));
+            body=body.child(col().gap_2().p_3().bg(rgb(CARD)).rounded_lg().child(label("Copy a question for your assistant with bucket totals only. No paths or files are shared.",12.,GRAY)).child(row().child(self.button(cx,99,"Copy question",true,true).on_click(cx.listener(move|s,_,_,cx|{cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));s.ask=false;s.status="Question copied".into();cx.notify()})))));
         }
         if let Some(keys) = &self.review {
             body=body.child(bold(format!("Clean {} permanently?",sum(keys)),19.)).child(label(format!("Files last modified over {} days ago. Close package managers first. This bypasses the Recycle Bin.",self.days()),13.,GRAY))
- .child(row().gap(px(8.)).child(button(1,"Cancel",false).on_click(cx.listener(|s,_,_,cx|{s.cancel();cx.notify()}))).child(button(2,"Clean permanently",true).on_click(cx.listener(|s,_,_,cx|s.refresh(true,cx)))));
+ .child(row().gap(px(8.)).child(self.button(cx,3,"Cancel",false,true).on_click(cx.listener(|s,_,_,cx|{s.cancel();cx.notify()}))).child(self.button(cx,2,"Clean permanently",true,true).on_click(cx.listener(|s,_,_,cx|s.refresh(true,cx)))));
             for &k in keys {
                 let i = &self.items[k];
                 body = body.child(
@@ -414,14 +483,19 @@ impl Render for Poo {
                     .gap(px(7.))
                     .child(bold(format!("{} free", fmt(self.free)), 17.))
                     .child(label(format!("of {}", fmt(self.total)), 12., GRAY).flex_1())
-                    .child(button(0, "More plans    ⌄", false).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.plans = !s.plans;
-                            cx.notify()
-                        },
-                    )))
                     .child(
-                        button(
+                        self.button(cx, 0, "More plans", false, true)
+                            .when(self.plans, |d| d.bg(rgb(0xd7eaff)))
+                            .child(chevron(self.plans))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.plans = !s.plans;
+                                s.ask = false;
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        self.button(
+                            cx,
                             1,
                             if self.busy {
                                 "Scanning…".into()
@@ -431,8 +505,8 @@ impl Render for Poo {
                                 format!("Clean {}…", fmt(ready))
                             },
                             true,
+                            ready > 0 && !self.busy,
                         )
-                        .when(ready == 0 || self.busy, |d| d.opacity(0.45))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if ready > 0 && !s.busy {
                                 s.preview(&eligible);
@@ -457,15 +531,22 @@ impl Render for Poo {
                     let mut plans = row().gap_2().child(label("Minimum age", 12., GRAY));
                     for (id, days) in [30, 7].into_iter().enumerate() {
                         plans = plans.child(
-                            button(90 + id, format!("{days} days"), self.days() == days)
-                                .when(self.busy, |d| d.opacity(0.4))
-                                .on_click(cx.listener(move |s, _, _, cx| {
+                            self.button(
+                                cx,
+                                90 + id,
+                                format!("{days} days"),
+                                self.days() == days,
+                                !self.busy,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| {
                                     if !s.busy {
                                         s.week = days == 7;
                                         s.plans = false;
                                         s.refresh(false, cx)
                                     }
-                                })),
+                                },
+                            )),
                         );
                     }
                     body = body.child(plans);
@@ -542,6 +623,7 @@ impl Render for Poo {
                     list = list.child(
                         row()
                             .id(("file", k))
+                            .active(|d| d.bg(rgb(0xd8e8fb)))
                             .cursor_pointer()
                             .hover(|d| d.bg(rgb(0xeeeeef)))
                             .px(px(10.))
@@ -615,10 +697,12 @@ impl Render for Poo {
                 }
                 let mut section = row().gap_2().child(bold(GROUPS[part].0, 13.).flex_1());
                 section = section.child(
-                    button(
+                    self.button(
+                        cx,
                         30 + part,
                         if expanded { "Hide details" } else { "Review" },
                         false,
+                        true,
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.expanded = if expanded { None } else { Some(part) };
@@ -627,12 +711,17 @@ impl Render for Poo {
                 );
                 if amount > 0 {
                     section = section.child(
-                        button(10 + part, format!("Clean {}…", fmt(amount)), false)
-                            .when(self.busy, |d| d.opacity(0.45))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.preview(&keys);
-                                cx.notify()
-                            })),
+                        self.button(
+                            cx,
+                            10 + part,
+                            format!("Clean {}…", fmt(amount)),
+                            false,
+                            !self.busy,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.preview(&keys);
+                            cx.notify()
+                        })),
                     );
                 }
                 body = body.child(
