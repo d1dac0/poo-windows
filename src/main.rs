@@ -169,41 +169,6 @@ impl Render for Poo {
             .border_r_1()
             .border_color(rgb(0xd5d5d5))
             .px(px(10.));
-        let mut lights = row().gap(px(9.)).pl(px(9.));
-        for (k, c) in [0xff6058, 0xffbd2e, 0x28c840].into_iter().enumerate() {
-            lights = lights.child(
-                div()
-                    .id(("light", k))
-                    .size(px(20.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        label(
-                            [
-                                "\u{e8bb}",
-                                "\u{e921}",
-                                if window.is_maximized() {
-                                    "\u{e923}"
-                                } else {
-                                    "\u{e922}"
-                                },
-                            ][k],
-                            10.,
-                            0x231e16,
-                        )
-                        .font_family("Segoe Fluent Icons"),
-                    )
-                    .bg(rgb(c))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .on_click(move |_, w, cx| match k {
-                        0 => cx.quit(),
-                        1 => w.minimize_window(),
-                        _ => w.zoom_window(),
-                    }),
-            )
-        }
         let toggle = row()
             .id("sidebar")
             .size(px(36.))
@@ -222,7 +187,7 @@ impl Render for Poo {
             .h(px(52.))
             .flex_shrink_0()
             .justify_between()
-            .child(lights)
+            .when(!self.hidden, |bar| bar.child(bold("Poo", 15.).pl(px(10.))))
             .child(toggle);
         if !self.hidden {
             side = side.child(top);
@@ -348,7 +313,6 @@ impl Render for Poo {
             .child(
                 col()
                     .flex_1()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
                     .child(bold(links[self.page].0, 14.))
                     .child(label(
                         format!(
@@ -681,13 +645,81 @@ impl Render for Poo {
                 );
             }
         }
-        row()
+        col()
             .size_full()
             .font_family("Segoe UI")
-            .bg(rgb(0xffffff))
-            .when(!self.hidden, |d| d.child(side.h_full()))
-            .child(col().flex_1().min_w_0().h_full().child(heading).child(body))
+            .when(!window.is_fullscreen(), |root| {
+                root.child(titlebar(window, self.hidden))
+            })
+            .child(
+                row()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(rgb(0xffffff))
+                    .when(!self.hidden, |d| d.child(side.h_full()))
+                    .child(col().flex_1().min_w_0().h_full().child(heading).child(body)),
+            )
     }
+}
+fn titlebar(window: &Window, hidden: bool) -> Stateful<Div> {
+    let control = |id: &'static str, glyph: &'static str, area: WindowControlArea| {
+        let close = area == WindowControlArea::Close;
+        row()
+            .id(id)
+            .occlude()
+            .w(px(46.))
+            .h_full()
+            .justify_center()
+            .text_color(rgb(0x383838))
+            .hover(move |style| {
+                if close {
+                    style.bg(rgb(0xe81123)).text_color(rgb(0xffffff))
+                } else {
+                    style.bg(rgb(0xe6e6e6))
+                }
+            })
+            .window_control_area(area)
+            .child(
+                div()
+                    .font_family("Segoe Fluent Icons")
+                    .text_size(px(10.))
+                    .line_height(px(10.))
+                    .child(glyph),
+            )
+    };
+    row()
+        .id("titlebar")
+        .h(px(32.))
+        .flex_shrink_0()
+        .bg(rgb(0xffffff))
+        .window_control_area(WindowControlArea::Drag)
+        .when(!hidden, |bar| {
+            bar.child(
+                div()
+                    .w(px(270.))
+                    .h_full()
+                    .bg(rgb(0xedecec))
+                    .border_r_1()
+                    .border_color(rgb(0xd5d5d5)),
+            )
+        })
+        .child(div().flex_1())
+        .child(control(
+            "window-minimize",
+            "\u{e921}",
+            WindowControlArea::Min,
+        ))
+        .child(if window.is_maximized() {
+            control("window-restore", "\u{e923}", WindowControlArea::Max)
+        } else {
+            control("window-maximize", "\u{e922}", WindowControlArea::Max)
+        })
+        .child(control(
+            "window-close",
+            "\u{e8bb}",
+            WindowControlArea::Close,
+        ))
 }
 fn main() {
     gpui_platform::application().run(|cx| {
