@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod docker;
+mod remove;
 mod scan;
 use gpui::{prelude::*, *};
 use scan::{GROUPS, Item};
@@ -57,6 +58,8 @@ struct Poo {
     manifest_page: usize,
     docker_status: String,
     docker_busy: bool,
+    docker_inspected: bool,
+    docker_review: Option<(docker::Action, u64)>,
     report: String,
     week: bool,
     expanded: Option<usize>,
@@ -64,6 +67,7 @@ struct Poo {
     plans: bool,
     hidden: bool,
     review: Option<Vec<usize>>,
+    removing: Option<usize>,
     status: String,
     free: u64,
     total: u64,
@@ -134,26 +138,55 @@ impl Poo {
     fn days(&self) -> u64 {
         if self.week { 7 } else { 30 }
     }
-    fn inspect_docker(&mut self, cx: &mut Context<Self>) {
+    fn run_docker(&mut self, action: docker::Action, cx: &mut Context<Self>) {
+        let days = self.days();
+        let inspect = action == docker::Action::Inspect;
+        // Compacting works with Docker stopped, so it does not need a successful inspection.
+        let inspected = self.docker_inspected || action == docker::Action::Compact;
+        if !inspect && (!inspected || self.docker_review != Some((action, days))) {
+            return;
+        }
         if self.docker_busy || std::env::var_os("POO_WINDOW_TEST").is_some() {
             return;
         }
         self.docker_busy = true;
-        self.docker_status = "Reading Docker Desktop usage…".into();
+        self.docker_inspected = false;
+        self.docker_review = None;
+        self.docker_status = if inspect {
+            "Reading Docker Desktop usage…"
+        } else if action == docker::Action::Compact {
+            "Stopping Docker and compacting its disk. Approve the Windows prompt…"
+        } else {
+            "Docker cleanup running…"
+        }
+        .into();
         cx.notify();
-        let task = cx.background_executor().spawn(async { docker::usage() });
+        let task = cx
+            .background_executor()
+            .spawn(async move { docker::run(action, days) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 s.docker_busy = false;
-                s.docker_status = result;
+                s.docker_inspected = inspect && result.is_ok();
+                s.docker_status = result.unwrap_or_else(|e| e);
                 cx.notify()
             });
         })
         .detach();
     }
     fn cancel(&mut self) {
+        self.docker_review = None;
         self.review = None;
+        self.removing = None;
+    }
+    /// Opens the confirmation for emptying one known folder. Nothing is deleted here.
+    fn confirm_removal(&mut self, id: usize) {
+        if self.busy || !self.items.get(id).is_some_and(|i| remove::kind(&i.title).is_some()) {
+            return;
+        }
+        self.cancel();
+        self.removing = Some(id);
     }
     fn preview(&mut self, ids: &[usize]) {
         if self.busy {
@@ -164,6 +197,8 @@ impl Poo {
             .copied()
             .filter(|&k| self.items[k].eligible() > 0)
             .collect();
+        self.docker_review = None;
+        self.removing = None;
         self.manifest_page = 0;
         self.review = (!selected.is_empty()).then_some(selected);
     }
@@ -179,6 +214,12 @@ impl Poo {
                 plan.push((i.path.clone(), std::mem::take(&mut i.files)))
             }
         }
+        let removal = self
+            .removing
+            .take()
+            .filter(|_| delete)
+            .and_then(|id| self.items.get(id))
+            .map(|i| (i.title.clone(), i.path.clone()));
         self.review = None;
         self.busy = true;
         self.status = if delete {
@@ -188,6 +229,8 @@ impl Poo {
         }
         .into();
         cx.notify();
+        self.docker_review = None;
+        self.docker_inspected = false;
         self.report.clear();
         self.items.clear();
         let drive = std::env::var_os("USERPROFILE").unwrap_or_default();
@@ -198,6 +241,7 @@ impl Poo {
         let task = cx.background_executor().spawn(async move {
             let count: usize = plan.iter().map(|(_, files)| files.len()).sum();
             let before = fs2::available_space(&drive).ok();
+            let folder = removal.map(|(title, path)| remove::run(&title, &path));
             let skipped = scan::clean(plan, days);
             let report = if delete {
                 let delta = before
@@ -206,10 +250,16 @@ impl Poo {
                         format!("{}{}", if b >= a { "+" } else { "−" }, fmt(a.abs_diff(b)))
                     })
                     .unwrap_or_else(|| "unavailable".into());
-                format!(
-                    "{} removed · {skipped} skipped · Observed change in free space {delta}",
-                    count - skipped
-                )
+                match folder {
+                    Some(Err(why)) => format!("Nothing removed. {why}"),
+                    Some(Ok((removed, skipped))) => format!(
+                        "{removed} removed · {skipped} skipped · Observed change in free space {delta}"
+                    ),
+                    None => format!(
+                        "{} removed · {skipped} skipped · Observed change in free space {delta}",
+                        count - skipped
+                    ),
+                }
             } else {
                 String::new()
             };
@@ -346,7 +396,7 @@ impl Render for Poo {
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.page = k;
-                        s.review = None;
+                        s.cancel();
                         cx.notify()
                     })),
             )
@@ -468,7 +518,8 @@ impl Render for Poo {
                 "body",
                 self.page
                     + if self.ask { 40 } else { 0 }
-                    + if self.review.is_some() { 20 } else { 0 },
+                    + if self.review.is_some() { 20 } else { 0 }
+                    + if self.removing.is_some() { 80 } else { 0 },
             ))
             .flex_1()
             .min_h_0()
@@ -501,7 +552,46 @@ impl Render for Poo {
             );
             body=body.child(col().gap_2().p_3().bg(rgb(CARD)).rounded_lg().child(label("Copy a question for your assistant with bucket totals only. No paths or files are shared.",12.,GRAY)).child(row().child(self.button(cx,99,"Copy question",true,true).on_click(cx.listener(move|s,_,_,cx|{if std::env::var_os("POO_WINDOW_TEST").is_none(){cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));}s.ask=false;s.status="Question copied".into();cx.notify()})))));
         }
-        if let Some(keys) = &self.review {
+        let removing = self.removing.and_then(|k| {
+            let i = self.items.get(k)?;
+            Some((i, remove::kind(&i.title)?))
+        });
+        if let Some((i, kind)) = removing {
+            body = body
+                .child(bold(format!("Remove {} permanently?", i.title), 19.))
+                .child(
+                    label(
+                        format!(
+                            "{} · {} · {}",
+                            fmt(i.size),
+                            file_count(i.count),
+                            i.path.display()
+                        ),
+                        13.,
+                        GRAY,
+                    )
+                    .whitespace_normal(),
+                )
+                .child(
+                    col().bg(rgb(0xfff5e8)).rounded_lg().p_3().child(
+                        label(remove::caution(kind), 12., 0x654927).whitespace_normal(),
+                    ),
+                )
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(self.button(cx, 3, "Cancel", false, true).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.cancel();
+                                cx.notify()
+                            }),
+                        ))
+                        .child(
+                            self.button(cx, 4, "Remove folder contents", true, true)
+                                .on_click(cx.listener(|s, _, _, cx| s.refresh(true, cx))),
+                        ),
+                );
+        } else if let Some(keys) = &self.review {
             body=body.child(bold(format!("Clean {} permanently?",fmt(sum(keys))),19.)).child(label(format!("Files last modified over {} days ago. Stop builds and package managers first. This bypasses the Recycle Bin.",self.days()),13.,GRAY))
  .child(row().gap(px(8.)).child(self.button(cx,3,"Cancel",false,true).on_click(cx.listener(|s,_,_,cx|{s.cancel();cx.notify()}))).child(self.button(cx,2,"Clean permanently",true,true).on_click(cx.listener(|s,_,_,cx|s.refresh(true,cx)))));
             for &k in keys {
@@ -771,6 +861,18 @@ impl Render for Poo {
                                         13.,
                                         GRAY,
                                     ))
+                                    .when(show_path && remove::kind(&i.title).is_some(), |d| {
+                                        d.child(
+                                            self.button(cx, 200 + k, "Remove…", false, !self.busy)
+                                                .ml(px(10.))
+                                                .on_click(cx.listener(move |s, _, _, cx| {
+                                                    // Keep the row from opening Explorer too.
+                                                    cx.stop_propagation();
+                                                    s.confirm_removal(k);
+                                                    cx.notify()
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         icon("\u{e946}", GRAY)
                                             .ml(px(10.))
@@ -801,14 +903,31 @@ impl Render for Poo {
                             cx,
                             76,
                             if self.docker_busy {
-                                "Reading…"
+                                "Working…"
                             } else {
                                 "Inspect Docker"
                             },
                             false,
                             !self.docker_busy,
                         )
-                        .on_click(cx.listener(|s, _, _, cx| s.inspect_docker(cx))),
+                        .on_click(
+                            cx.listener(|s, _, _, cx| s.run_docker(docker::Action::Inspect, cx)),
+                        ),
+                    );
+                    section = section.child(
+                        self.button(
+                            cx,
+                            77,
+                            docker::Action::Compact.label(self.days()),
+                            false,
+                            !self.docker_busy,
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if !s.docker_busy {
+                                s.docker_review = Some((docker::Action::Compact, s.days()));
+                                cx.notify()
+                            }
+                        })),
                     );
                 }
                 section = section.child(
@@ -845,8 +964,71 @@ impl Render for Poo {
                         .gap(px(5.))
                         .child(section)
                         .child(label(reason(part, self.days()), 12., 0x626267))
-                        .when(part == 3 && !self.docker_status.is_empty(), |d| {
-                            d.child(label(self.docker_status.clone(), 12., 0x234769))
+                        .when(part == 3, |mut d| {
+                            if !self.docker_status.is_empty() {
+                                d = d.child(
+                                    label(self.docker_status.clone(), 12., 0x234769)
+                                        .whitespace_normal(),
+                                )
+                            }
+                            if let Some((action, days)) = self.docker_review {
+                                let compact = action == docker::Action::Compact;
+                                d.child(
+                                    col()
+                                        .gap_2()
+                                        .bg(rgb(0xfff5e8))
+                                        .rounded_lg()
+                                        .p_3()
+                                        .child(bold(action.description(days), 13.).whitespace_normal())
+                                        .child(label(action.caution(), 12., 0x654927).whitespace_normal())
+                                        .child(
+                                            row()
+                                                .gap_2()
+                                                .child(self.button(cx, 87, "Cancel", false, true).on_click(
+                                                    cx.listener(|s, _, _, cx| {
+                                                        s.docker_review = None;
+                                                        cx.notify()
+                                                    }),
+                                                ))
+                                                .child(
+                                                    self.button(
+                                                        cx,
+                                                        88,
+                                                        if compact {
+                                                            "Stop Docker and compact"
+                                                        } else {
+                                                            "Remove permanently"
+                                                        },
+                                                        true,
+                                                        !self.docker_busy,
+                                                    )
+                                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                                        s.run_docker(action, cx)
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                            } else if self.docker_inspected {
+                                let mut actions = row().gap_2().flex_wrap();
+                                for (id, action) in [
+                                    (84, docker::Action::BuildCache),
+                                    (85, docker::Action::DanglingImages),
+                                    (110, docker::Action::UnusedImages),
+                                    (111, docker::Action::AnonymousVolumes),
+                                    (112, docker::Action::UnusedVolumes),
+                                ] {
+                                    actions = actions.child(
+                                        self.button(cx, id, action.label(self.days()), false, true)
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                s.docker_review = Some((action, s.days()));
+                                                cx.notify()
+                                            })),
+                                    );
+                                }
+                                d.child(actions)
+                            } else {
+                                d
+                            }
                         })
                         .child(list),
                 );
@@ -1009,12 +1191,12 @@ fn reason(group: usize, days: u64) -> String {
 0=>"Shaders rebuild on launch. Active graphics caches are protected.",
 1=>return format!("Only Rust incremental files in idle builds older than {days} days. The next build may take longer."),
 2=>"Removing models can require large downloads or lose local changes. Review only.",
-3=>"Allocated disk space. Volumes and databases stay protected. Inspection is read-only.",
-4=>return format!("pip wheels and HTTP caches over {days} days old may need downloading or rebuilding."),
-5=>"Downloads and backups may be your only copy. Review manually before deleting.",
-6=>"Dependencies may contain local changes. Check the project before reinstalling.",
-7=>"Worktrees can contain uncommitted edits. Review them in Git.",
-_=>return format!("Only npm logs and Rust scratch objects older than {days} days qualify. Crash dumps stay protected.")
+3=>"Allocated disk space. Inspect first to review cleanup options. Removing volumes needs its own confirmation. Compact disk returns freed space to Windows.",
+4=>return format!("pip wheels and HTTP caches over {days} days old may need downloading or rebuilding. Review offers Remove for whole uv, pnpm, Gradle and Cargo caches."),
+5=>"Downloads and backups may be your only copy. Review offers Remove for device backups after a confirmation.",
+6=>"Dependencies may contain local changes. Check the project before reinstalling. Review offers Remove for NuGet packages.",
+7=>"Worktrees can contain uncommitted edits. Review offers Remove, which Git must verify as clean and pushed first.",
+_=>return format!("Only npm logs and Rust scratch objects older than {days} days qualify for Clean. Crash dumps stay protected. Review offers Remove for all of Temp.")
 }.into()
 }
 fn file_count(n: u64) -> String {

@@ -41,7 +41,7 @@ impl Item {
 fn plain(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & 0x400 == 0)
 }
-fn allowed(root: &Path, p: &Path) -> bool {
+pub(crate) fn allowed(root: &Path, p: &Path) -> bool {
     p.starts_with(root) && p.ancestors().filter(|a| a.parent().is_some()).all(plain)
 }
 fn candidate(title: &str, path: &Path) -> bool {
@@ -301,34 +301,22 @@ fn normalizes_explorer_paths() {
     }
 }
 
-pub fn scan(days: u64, mut emit: impl FnMut(Item)) {
+pub fn scan(days: u64, emit: impl FnMut(Item)) {
+    let workers = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .min(4);
+    scan_with_workers(days, workers, emit)
+}
+fn scan_with_workers(days: u64, workers: usize, mut emit: impl FnMut(Item)) {
     let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
         return;
     };
     let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
         return;
     };
-    let mut add = |title: &str, group, path: PathBuf, clean| {
-        let path = windows_path(&path);
-        if !path.is_dir() || !allowed(&path, &path) {
-            return;
-        }
-        let mut i = Item {
-            title: title.into(),
-            group,
-            path: path.clone(),
-            ..Default::default()
-        };
-        walk(&mut i, &path, clean, days);
-        if i.incomplete
-            || (i.group == 1
-                && (!i.modified.is_some_and(|t| older(t, days)) || cargo_guard(&path).is_none()))
-        {
-            i.files.clear();
-        }
-        if i.size > 0 || i.incomplete {
-            emit(i)
-        }
+    let mut jobs = Vec::new();
+    let mut add = |title: &str, group: usize, path: PathBuf, clean: bool| {
+        jobs.push((title.to_owned(), group, path, clean))
     };
     for (name, g, p, c) in [
         ("npm logs", 8, "npm-cache/_logs", true),
@@ -371,6 +359,51 @@ pub fn scan(days: u64, mut emit: impl FnMut(Item)) {
         }
     }
     add("Temporary files", 8, local.join("Temp"), true);
+    // Start the large Temp tree alongside other roots. Only the receiver updates the UI.
+    jobs.rotate_right(1);
+    let jobs = std::sync::Mutex::new(jobs.into_iter());
+    let (tx, rx) = std::sync::mpsc::sync_channel(workers);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let jobs = &jobs;
+            let tx = tx.clone();
+            scope.spawn(move || {
+                loop {
+                    let job = jobs.lock().unwrap().next();
+                    let Some((title, group, path, clean)) = job else {
+                        break;
+                    };
+                    let path = windows_path(&path);
+                    if !path.is_dir() || !allowed(&path, &path) {
+                        continue;
+                    }
+                    let mut i = Item {
+                        title: title,
+                        group,
+                        path: path.clone(),
+                        ..Default::default()
+                    };
+                    walk(&mut i, &path, clean, days);
+                    if i.incomplete
+                        || (i.group == 1
+                            && (!i.modified.is_some_and(|t| older(t, days))
+                                || cargo_guard(&path).is_none()))
+                    {
+                        i.files.clear();
+                    }
+                    if i.size > 0 || i.incomplete {
+                        if tx.send(i).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for item in rx {
+            emit(item)
+        }
+    });
 }
 #[test]
 fn guarded_cleanup() {
@@ -580,4 +613,22 @@ fn measure_sparse_disk() {
     drop(file);
     assert!(allocated(&p).unwrap() < fs::metadata(&p).unwrap().len());
     fs::remove_file(p).unwrap();
+}
+#[test]
+#[ignore = "read-only timing check on the current profile"]
+fn benchmark_scan() {
+    for n in [1, 4] {
+        let start = std::time::Instant::now();
+        let mut roots = std::collections::HashSet::new();
+        let mut files = 0;
+        scan_with_workers(30, n, |item| {
+            assert!(roots.insert(item.path));
+            files += item.count;
+        });
+        println!(
+            "{n} workers: {} folders, {files} files, {:?}",
+            roots.len(),
+            start.elapsed()
+        );
+    }
 }

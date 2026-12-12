@@ -178,6 +178,27 @@ try{
     Save-PooCapture 'result'
     if((Test-Path $logs) -or (Test-Path $cache)){throw 'Fixture cleanup did not finish'}
     if(@(Get-ChildItem $profileDir -Recurse -File -Filter 'keep.*').Count -ne 4){throw 'Protected fixture missing'}
+    # Whole-folder removal: Review, Remove, Cancel, then Remove and confirm on the fixture Temp.
+    $temp=Join-Path $local 'Temp\keep.txt'
+    Send-PooPointer 43 310 0 $true
+    Save-PooCapture 'details'
+    Send-PooPointer 84 392 0 $true
+    Save-PooCapture 'remove'
+    Test-ChangedCapture details remove
+    [PooTestWindow]::Key($handle,$child.Id,0x1b)
+    Save-PooCapture 'remove-cancel'
+    Test-ChangedCapture remove remove-cancel
+    if(!(Test-Path $temp)){throw 'Cancel removed the fixture Temp file'}
+    Send-PooPointer 43 310 0 $true
+    Start-Sleep -Milliseconds 250
+    Send-PooPointer 84 392 0 $true
+    Start-Sleep -Milliseconds 250
+    [PooTestWindow]::Pointer($handle,$child.Id,[int](445*$scale),[int](263*$scale),0,$true)
+    Start-Sleep -Milliseconds 900
+    Save-PooCapture 'removed'
+    if(Test-Path $temp){throw 'Fixture Temp removal did not finish'}
+    if(!(Test-Path (Split-Path $temp))){throw 'The Temp folder itself must stay'}
+    if(@(Get-ChildItem $profileDir -Recurse -File -Filter 'keep.*').Count -ne 3){throw 'Removal touched another folder'}
 } finally {
     if($child -and !$child.HasExited){$child.Kill();$child.WaitForExit()}
     if($oldDpi -ne [IntPtr]::Zero){[void][PooTestWindow]::SetThreadDpiAwarenessContext($oldDpi)}
