@@ -1,0 +1,15 @@
+[package]
+name = "poo-windows"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-channel = "2.5"
+gpui = "0.3.0"
+fs2 = "0.4"
+gpui_platform = "0.3.0"
+
+[profile.dev]
+debug = 0
+incremental = false
+
