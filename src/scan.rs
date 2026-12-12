@@ -96,6 +96,27 @@ pub fn clean(items: Vec<(PathBuf, Vec<File>)>) -> usize {
     }
     skipped
 }
+fn windows_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+#[test]
+fn normalizes_explorer_paths() {
+    for (mixed, expected) in [
+        (
+            r"C:\Users\Example\AppData\Local\Docker/wsl",
+            r"C:\Users\Example\AppData\Local\Docker\wsl",
+        ),
+        (
+            r"C:\Users\Example\source/repos\my project\target",
+            r"C:\Users\Example\source\repos\my project\target",
+        ),
+        (r"\\server\share\a/b", r"\\server\share\a\b"),
+    ] {
+        assert_eq!(windows_path(Path::new(mixed)).as_os_str(), expected);
+    }
+}
+
 pub fn scan(mut emit: impl FnMut(Item)) {
     let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
         return;
@@ -104,6 +125,7 @@ pub fn scan(mut emit: impl FnMut(Item)) {
         return;
     };
     let mut add = |title: &str, group, path: PathBuf, clean| {
+        let path = windows_path(&path);
         if !path.is_dir() || !allowed(&path, &path) {
             return;
         }

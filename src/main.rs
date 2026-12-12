@@ -580,11 +580,17 @@ impl Render for Poo {
                                             .text_size(px(12.)),
                                     ),
                             )
-                            .on_click(move |_, _, _| {
-                                let _ = std::process::Command::new("explorer.exe")
-                                    .arg(&path)
-                                    .spawn();
-                            }),
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if !path.is_dir()
+                                    || std::process::Command::new("explorer.exe")
+                                        .arg(&path)
+                                        .spawn()
+                                        .is_err()
+                                {
+                                    s.status = "Cannot open folder. Refresh and try again.".into();
+                                    cx.notify();
+                                }
+                            })),
                     )
                 }
                 let mut section = row()
