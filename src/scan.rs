@@ -17,12 +17,13 @@ pub const GROUPS: [(&str, &str, u32); 9] = [
 ];
 #[derive(Clone)]
 pub struct File {
-    path: PathBuf,
+    pub path: PathBuf,
     modified: SystemTime,
-    size: u64,
+    pub size: u64,
 }
 #[derive(Default)]
 pub struct Item {
+    pub logical_disk: Option<u64>,
     pub title: String,
     pub group: usize,
     pub path: PathBuf,
@@ -57,6 +58,106 @@ fn candidate(title: &str, path: &Path) -> bool {
         _ => false,
     }
 }
+
+fn older(t: SystemTime, days: u64) -> bool {
+    t.elapsed()
+        .is_ok_and(|d| d > Duration::from_secs(days * 86400))
+}
+fn parts<'a>(root: &Path, path: &'a Path) -> Option<Vec<&'a str>> {
+    path.strip_prefix(root)
+        .ok()?
+        .iter()
+        .map(|s| s.to_str())
+        .collect()
+}
+fn token(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+fn generated(i: &Item, path: &Path) -> bool {
+    if !matches!(i.title.as_str(), "Temporary files" | "pip wheels") && i.group != 1 {
+        return candidate(&i.title, path);
+    }
+    let Some(p) = parts(&i.path, path) else {
+        return false;
+    };
+    match p.as_slice() {
+        [profile, "incremental", krate, session, file] if i.group == 1 => {
+            matches!(*profile, "debug" | "release")
+                && krate
+                    .rsplit_once('-')
+                    .is_some_and(|(_, hash)| token(hash, 13))
+                && session.starts_with("s-")
+                && !session.ends_with("-working")
+                && session.split('-').count() == 4
+                && (matches!(
+                    *file,
+                    "dep-graph.bin" | "query-cache.bin" | "work-products.bin"
+                ) || file.strip_suffix(".o").is_some_and(|stem| token(stem, 25)))
+        }
+        [dir, file] if i.title == "Temporary files" => {
+            dir.strip_prefix("rustc").is_some_and(|id| token(id, 6)) && file.ends_with(".rcgu.o")
+        }
+        [a, b, c, d, file] if i.title == "pip wheels" => {
+            [a, b, c]
+                .iter()
+                .all(|v| v.len() == 2 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+                && d.len() == 50
+                && d.bytes().all(|c| c.is_ascii_hexdigit())
+                && file.ends_with(".whl")
+        }
+        _ => false,
+    }
+}
+fn cargo_guard(root: &Path) -> Option<Vec<fs::File>> {
+    let manifest = root.parent()?.join("Cargo.toml");
+    if !manifest.is_file()
+        || !plain(&manifest)
+        || !plain(&root.join("CACHEDIR.TAG"))
+        || !root.join(".rustc_info.json").is_file()
+    {
+        return None;
+    }
+    if !allowed(root, root) {
+        return None;
+    }
+    let mut guards = vec![];
+    for profile in ["debug", "release"] {
+        let folder = root.join(profile);
+        if !folder.try_exists().ok()? {
+            continue;
+        }
+        let lock = folder.join(".cargo-lock");
+        if !allowed(root, &lock) {
+            return None;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock)
+            .ok()?;
+        fs2::FileExt::try_lock_exclusive(&file).ok()?;
+        guards.push(file)
+    }
+    (!guards.is_empty()).then_some(guards)
+}
+fn allocated(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, SetLastError},
+        Storage::FileSystem::GetCompressedFileSizeW,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut hi = 0;
+    // The UTF-16 path is terminated and both buffers stay alive for the call.
+    unsafe {
+        SetLastError(0);
+        let lo = GetCompressedFileSizeW(wide.as_ptr(), &mut hi);
+        if lo == u32::MAX && GetLastError() != 0 {
+            return None;
+        }
+        Some(((hi as u64) << 32) | lo as u64)
+    }
+}
 fn walk(i: &mut Item, p: &Path, clean: bool, days: u64) {
     let Ok(dir) = fs::read_dir(p) else {
         i.incomplete = true;
@@ -78,16 +179,28 @@ fn walk(i: &mut Item, p: &Path, clean: bool, days: u64) {
             walk(i, &e.path(), clean, days)
         } else if m.is_file() {
             i.count += 1;
-            i.size += m.len();
+            if i.group == 3 {
+                *i.logical_disk.get_or_insert(0) += m.len();
+                if let Some(bytes) = allocated(&e.path()) {
+                    i.size += bytes
+                } else {
+                    i.incomplete = true
+                }
+            } else {
+                i.size += m.len();
+            }
             i.modified = i.modified.max(m.modified().ok());
             if clean
-                && candidate(&i.title, &e.path())
+                && (i.group != 1 || i.path.ends_with("target"))
                 && m.len() > 0
                 && let Ok(modified) = m.modified()
                 && modified
                     .elapsed()
                     .is_ok_and(|d| d > Duration::from_secs(days * 86400))
             {
+                if !generated(i, &e.path()) {
+                    continue;
+                }
                 i.files.push(File {
                     path: e.path(),
                     modified,
@@ -97,21 +210,75 @@ fn walk(i: &mut Item, p: &Path, clean: bool, days: u64) {
         }
     }
 }
-pub fn clean(items: Vec<(PathBuf, Vec<File>)>) -> usize {
+pub fn clean(items: Vec<(PathBuf, Vec<File>)>, days: u64) -> usize {
     let mut skipped = 0;
     for (root, files) in items {
+        let _guards = if root.ends_with("target") {
+            let Some(guards) = cargo_guard(&root) else {
+                skipped += files.len();
+                continue;
+            };
+            let mut check = Item {
+                path: root.clone(),
+                group: 1,
+                ..Default::default()
+            };
+            walk(&mut check, &root, false, days);
+            if check.incomplete
+                || !check.modified.is_some_and(|t| older(t, days))
+                || files.iter().any(|f| !generated(&check, &f.path))
+            {
+                skipped += files.len();
+                continue;
+            }
+            Some(guards)
+        } else {
+            None
+        };
         for f in files {
             if !allowed(&root, &f.path)
                 || !fs::symlink_metadata(&f.path).is_ok_and(|m| {
                     m.is_file() && m.len() == f.size && m.modified().ok() == Some(f.modified)
                 })
-                || fs::remove_file(&f.path).is_err()
+                || !remove_unchanged(&f)
             {
                 skipped += 1
             }
         }
     }
     skipped
+}
+fn remove_unchanged(f: &File) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let Ok(handle) = fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&f.path)
+    else {
+        return false;
+    };
+    let Ok(m) = handle.metadata() else {
+        return false;
+    };
+    if !m.is_file()
+        || m.file_attributes() & 0x400 != 0
+        || m.len() != f.size
+        || m.modified().ok() != Some(f.modified)
+    {
+        return false;
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // Delete through the validated exclusive handle. No second path lookup.
+    unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ) != 0
+    }
 }
 fn windows_path(path: &Path) -> PathBuf {
     path.components().collect()
@@ -153,7 +320,10 @@ pub fn scan(days: u64, mut emit: impl FnMut(Item)) {
             ..Default::default()
         };
         walk(&mut i, &path, clean, days);
-        if i.incomplete {
+        if i.incomplete
+            || (i.group == 1
+                && (!i.modified.is_some_and(|t| older(t, days)) || cargo_guard(&path).is_none()))
+        {
             i.files.clear();
         }
         if i.size > 0 || i.incomplete {
@@ -165,6 +335,7 @@ pub fn scan(days: u64, mut emit: impl FnMut(Item)) {
         ("Crash dumps", 8, "CrashDumps", false),
         ("pip HTTP cache", 4, "pip/Cache/http-v2", true),
         ("Legacy pip HTTP cache", 4, "pip/Cache/http", true),
+        ("pip wheels", 4, "pip/Cache/wheels", true),
         ("npm cache", 4, "npm-cache/_cacache", false),
         ("uv cache", 4, "uv/cache", false),
         ("NuGet HTTP cache", 4, "NuGet/v3-cache", true),
@@ -195,11 +366,11 @@ pub fn scan(days: u64, mut emit: impl FnMut(Item)) {
                 &format!("{} / {}", e.file_name().to_string_lossy(), sub),
                 if sub == "node_modules" { 6 } else { 1 },
                 e.path().join(sub),
-                false,
+                sub == "target",
             )
         }
     }
-    add("Temporary files", 8, local.join("Temp"), false);
+    add("Temporary files", 8, local.join("Temp"), true);
 }
 #[test]
 fn guarded_cleanup() {
@@ -220,10 +391,10 @@ fn guarded_cleanup() {
     };
     assert!(!allowed(&dir, &std::env::temp_dir()));
     fs::write(&p, "changed").unwrap();
-    assert_eq!(clean(vec![(dir.clone(), vec![f.clone()])]), 1);
+    assert_eq!(clean(vec![(dir.clone(), vec![f.clone()])], 30), 1);
     f.size = 7;
     f.modified = fs::metadata(&p).unwrap().modified().unwrap();
-    assert_eq!(clean(vec![(dir.clone(), vec![f])]), 0);
+    assert_eq!(clean(vec![(dir.clone(), vec![f])], 30), 0);
     fs::remove_dir(dir).unwrap();
 }
 
@@ -251,7 +422,7 @@ fn cleanup_plan_respects_cutoff_and_scope() {
     assert!(item.modified.is_some());
     walk(&mut item, &dir, true, 7);
     assert_eq!(item.eligible(), 4);
-    assert_eq!(clean(vec![(dir.clone(), item.files)]), 0);
+    assert_eq!(clean(vec![(dir.clone(), item.files)], 7), 0);
     assert!(!old.exists());
     assert!(kept.exists());
     fs::remove_file(kept).unwrap();
@@ -321,4 +492,92 @@ fn preview_and_cancel_preserve_files() {
         fs::remove_file(path).unwrap();
     }
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn protect_builds_and_personal_files() {
+    let project = std::env::temp_dir().join(format!("poo-build-{}", std::process::id()));
+    fs::create_dir(&project).unwrap();
+    let root = project.join("target");
+    let cache = root.join(
+        "debug/incremental/demo-1drtjgd9z36g8/s-hp02h9gflx-0hvlbu3-38zw4cltimrlzbl6p8vcpv4rv",
+    );
+    fs::create_dir_all(&cache).unwrap();
+    let object = cache.join("2evxogtdku0sjl1x87wntphpf.o");
+    let personal = root.join("keep.png");
+    let old = SystemTime::now() - Duration::from_secs(45 * 86400);
+    for path in [
+        project.join("Cargo.toml"),
+        root.join("CACHEDIR.TAG"),
+        root.join(".rustc_info.json"),
+        root.join("debug/.cargo-lock"),
+        object.clone(),
+        personal.clone(),
+    ] {
+        fs::write(&path, "data").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let mut item = Item {
+        group: 1,
+        path: root.clone(),
+        ..Default::default()
+    };
+    walk(&mut item, &root, true, 30);
+    assert_eq!(item.eligible(), 4);
+    let plan = || vec![(root.clone(), item.files.clone())];
+    let guard = cargo_guard(&root).unwrap();
+    assert_eq!(clean(plan(), 30), 1);
+    drop(guard);
+    fs::write(&personal, "recent").unwrap();
+    assert_eq!(clean(plan(), 30), 1);
+    fs::File::options()
+        .write(true)
+        .open(&personal)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(clean(plan(), 30), 0);
+    assert!(!object.exists());
+    assert_eq!(fs::read(&personal).unwrap(), b"recent");
+    fs::remove_dir_all(project).unwrap();
+}
+#[test]
+fn narrow_temp_and_wheel_matching() {
+    let mut i = Item {
+        path: PathBuf::from("base"),
+        title: "Temporary files".into(),
+        group: 8,
+        ..Default::default()
+    };
+    assert!(generated(&i, Path::new("base/rustcABC123/demo.rcgu.o")));
+    assert!(!generated(&i, Path::new("base/rustcABC123/notes.txt")));
+    assert!(!generated(&i, Path::new("base/user/demo.rcgu.o")));
+    i.title = "pip wheels".into();
+    assert!(generated(
+        &i,
+        Path::new(&format!("base/00/aa/ff/{}/pkg.whl", "a".repeat(50)))
+    ));
+    assert!(!generated(&i, Path::new("base/custom.whl")));
+}
+#[test]
+fn measure_sparse_disk() {
+    use std::os::windows::process::CommandExt;
+    let p = std::env::temp_dir().join(format!("poo-sparse-{}.vhdx", std::process::id()));
+    let file = fs::File::create_new(&p).unwrap();
+    let sparse = std::process::Command::new("fsutil.exe")
+        .args(["sparse", "setflag"])
+        .arg(&p)
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    assert!(sparse.status.success());
+    file.set_len(16 * 1024 * 1024).unwrap();
+    drop(file);
+    assert!(allocated(&p).unwrap() < fs::metadata(&p).unwrap().len());
+    fs::remove_file(p).unwrap();
 }

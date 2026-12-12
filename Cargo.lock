@@ -3464,6 +3464,7 @@ dependencies = [
  "fs2",
  "gpui",
  "gpui_platform",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
