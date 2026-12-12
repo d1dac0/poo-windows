@@ -3424,6 +3424,7 @@ name = "poo-windows"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "embed-resource",
  "fs2",
  "gpui",
  "gpui_platform",

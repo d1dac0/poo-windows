@@ -25,3 +25,5 @@ Use [GitHub Issues](https://github.com/d1dac0/poo-windows/issues) for stories an
 3. Close the story after merge when its acceptance criteria pass, the Windows build and tests succeed, and UI changes include screenshots. Test deletion only with disposable fixtures.
 
 At sprint end, review completed stories, record blockers and return unfinished work to the backlog for prioritization.
+
+The Windows icon packages [the original artwork](https://github.com/morajabi/poo/blob/main/docs/images/icon.png) by Mo Rajabi under the MIT license.
