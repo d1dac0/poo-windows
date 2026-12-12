@@ -12,7 +12,17 @@ Poo offers three kinds of cleanup. Each one needs a confirmation, and each one b
 
 Nothing runs on its own. Poo has no background service, no scheduled cleaning and no network requests.
 
-## Run
+## Download
+
+Download the [Windows x64 executable and checksum](https://github.com/d1dac0/poo-windows/releases/latest). Run the executable on Windows 11. No installer or Rust toolchain is required. The binary is unsigned. Verify the SHA-256 digest with PowerShell before running it.
+
+```powershell
+Get-FileHash .\Poo-v0.1.0-windows-x64.exe -Algorithm SHA256
+```
+
+Start with **Clean** to review individual files. **Remove** applies to the entire selected folder, including recent files. Confirm only after reviewing its contents.
+
+## Build from source
 
 Use Windows 11 with Rustup, Rust 1.100.0 MSVC and Visual Studio C++ build tools.
 
@@ -102,11 +112,11 @@ Compacting deletes nothing inside Docker. It works with Docker stopped and does 
 
 A scan covers known default locations, including direct projects under source/repos, Codex worktrees and Apple/MobileSync/Backup. Browse and category views reuse the same list with full paths. Ask copies a question with bucket totals to the clipboard when requested, with no paths or file names. Fonts and icons come from Windows.
 
-Not included: container removal, per-device backup review, backup restoration and tray integration.
+Backups lists individual device folders for review. Remove applies to all device backups together. History shows the last ten file cleanups from %LOCALAPPDATA%\Poo\cleanup.tsv. It stores timestamps, actions, counts and observed disk changes without file paths. Docker operations are excluded. Container removal, backup restoration and tray integration are unavailable.
 
 ## Isolated Windows UI test
 
-Run `cargo build --locked` and then `./dev/window-test.ps1` in PowerShell. The script creates a disposable profile under `target/ui-tests`. It checks the child PID and HWND before sending messages, opens behind other apps without activation, and uses PrintWindow for each capture. It exercises Ask, More plans, the preview, Escape, scrolling, a two-file fixture cleanup, and cancelling then confirming removal of the fixture Temp folder. Screenshots stay in the ignored test directory and may include local paths.
+Run `cargo build --locked` and then `./dev/window-test.ps1` in PowerShell. The script creates a disposable profile under `target/ui-tests`. It checks the child PID and HWND before sending messages, opens behind other apps without activation, and uses PrintWindow for each capture. It exercises Ask, More plans, the preview, Escape, scrolling, a two-file fixture cleanup, and cancelling then confirming removal of the fixture Temp folder. Pass -Portable after a release build to run a standalone copy with a system-only PATH. Screenshots stay in the ignored test directory and may include local paths.
 
 ## Development workflow
 

@@ -214,6 +214,18 @@ impl Poo {
         if self.busy {
             return;
         }
+        if delete
+            && self
+                .removing
+                .iter()
+                .chain(self.review.iter().flatten())
+                .any(|&k| !self.items.get(k).is_some_and(Item::original_folder))
+        {
+            self.cancel();
+            self.status = "Folder changed. Refresh and review again.".into();
+            cx.notify();
+            return;
+        }
         let mut plan = vec![];
         if delete && let Some(ids) = self.review.take() {
             for id in ids {

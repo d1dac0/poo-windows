@@ -1,4 +1,5 @@
 # Runs only the Poo test instance created here. No desktop capture or input fallback.
+param([switch]$Portable)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 if (-not ('PooTestWindow' -as [type])) {
@@ -114,7 +115,19 @@ function Save-PooCapture([string]$Name){
         $bitmap.Save((Join-Path $run "$Name.png"),[Drawing.Imaging.ImageFormat]::Png)
     } finally {$graphics.Dispose();$bitmap.Dispose()}
 }
-$start=[Diagnostics.ProcessStartInfo]::new((Join-Path $root 'target\debug\poo-windows.exe'))
+$exe=Join-Path $root 'target\debug\poo-windows.exe'
+if($Portable){
+    $exe=Join-Path $run 'Poo.exe'
+    Copy-Item -LiteralPath (Join-Path $root 'target\release\poo-windows.exe') -Destination $exe
+}
+$start=[Diagnostics.ProcessStartInfo]::new($exe)
+if($Portable){
+    $start.WorkingDirectory=$run
+    $start.EnvironmentVariables['PATH']="$env:SystemRoot\System32;$env:SystemRoot"
+    foreach($key in @($start.EnvironmentVariables.Keys)){
+        if($key -match '^(CARGO|RUST|VCTools|VSINSTALL)'){$start.EnvironmentVariables.Remove($key)}
+    }
+}
 $start.UseShellExecute=$false
 $start.CreateNoWindow=$true
 $start.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
