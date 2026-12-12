@@ -1,20 +1,62 @@
 # Poo for Windows
 
-A standalone Rust and [GPUI](https://github.com/zed-industries/gpui) prototype based on the [Poo Overview](https://github.com/morajabi/poo/blob/main/docs/images/overview.png). Original design by Mo Rajabi, MIT. This project uses a Windows scanner and a GPUI interface. It does not load macOS rules or require the Swift app.
+Poo finds the folders that take disk space on a Windows developer machine and removes what you confirm. It is a standalone Rust and [GPUI](https://github.com/zed-industries/gpui) prototype based on the [Poo Overview](https://github.com/morajabi/poo/blob/main/docs/images/overview.png). Original design by Mo Rajabi, MIT. This project uses a Windows scanner and a GPUI interface. It does not load macOS rules or require the Swift app.
+
+Poo offers three kinds of cleanup. Each one needs a confirmation, and each one bypasses the Recycle Bin.
+
+| Action | What it removes |
+| --- | --- |
+| Clean | Old generated files inside a few caches and build folders. |
+| Remove | Everything inside one known folder, such as a package cache, Temp or device backups. |
+| Docker | Build cache, images and volumes that nothing uses. Compact disk then returns the space to Windows. |
+
+Nothing runs on its own. Poo has no background service, no scheduled cleaning and no network requests.
 
 ## Run
 
-Use Windows 11 with Rustup, Rust 1.100.0 MSVC and Visual Studio C++ build tools. Run `cargo run --locked` in this folder. Run `cargo test --locked` for the temporary-directory cleanup tests.
+Use Windows 11 with Rustup, Rust 1.100.0 MSVC and Visual Studio C++ build tools.
 
-1. Wait for Scan complete. Click a row to inspect the folder in Explorer.
-2. Choose Clean to review paths, counts and sizes. Use a category Clean button to limit the preview. Review shows retained and eligible amounts. More plans switches between 30 days (default) and 7 days, triggering a fresh scan.
-3. Cancel to keep everything. Clean permanently bypasses the Recycle Bin. Close package managers first.
+1. Run `cargo run --locked` in this folder.
+2. Wait for Scan complete. The scan walks up to four folders at once.
+3. Click a row to open that folder in Explorer.
 
-The preview lists every selected file, 20 per page. Eligible files include stale npm logs, pip HTTP entries and cached wheels, NuGet HTTP data, and recognized Rust scratch objects. Stop builds before cleaning. Only generated incremental compiler files in idle Cargo targets qualify. Poo checks Cargo locks and rechecks the age of the entire target before deletion. Custom files, build products outside incremental caches and active targets stay protected. Removed caches may need rebuilding or downloading. The completion report shows the observed free-space change on the profile volume, which can include concurrent writes. Incomplete scans of a folder exclude it from cleanup. Last modified is the newest file modification in the folder. Last use is unknown because Windows access times cannot establish actual use. The blue segment has a three-pixel minimum for visibility. The numeric label is the eligible logical size. A cleanup rechecks paths, lengths and timestamps. Age is a heuristic and does not establish that a file is idle. The scanner skips reparse points. No automatic cleaning, network requests or background service. Ask copies a question locally when requested.
+Run `cargo test --locked` for the tests. They use disposable folders under the system Temp folder.
+
+## Clean old files
+
+1. Choose Clean to review paths, counts and sizes. A category Clean button limits the preview to that category.
+2. Check the preview. It lists every selected file, 20 per page.
+3. Choose Clean permanently, or Cancel to keep everything.
+
+More plans switches the minimum age between 30 days (default) and 7 days and starts a fresh scan. Review on a category shows retained and eligible amounts.
+
+Eligible files:
+
+- npm logs
+- pip HTTP entries and cached wheels
+- NuGet HTTP data
+- Rust scratch objects in Temp
+- Generated incremental compiler files in idle Cargo targets
+
+Stop builds and close package managers first. Removed caches may need rebuilding or downloading.
+
+Safeguards:
+
+- Custom files, build products outside incremental caches and active targets stay protected.
+- Poo checks Cargo locks and rechecks the age of the entire target before deletion.
+- A cleanup rechecks each path, length and timestamp before deleting it.
+- A folder with an incomplete scan is excluded from cleanup.
+- The scanner skips reparse points.
+
+Age is a heuristic and does not establish that a file is idle.
 
 ## Remove whole folders
 
-Choose Review on a category, then Remove on a row. Poo shows one confirmation for that folder and empties it in place, keeping the folder itself. Files in use are skipped and counted. Links and junctions are removed as links and never followed. Removal only runs on these fixed locations and refuses if the folder moved or is redirected.
+1. Choose Review on a category.
+2. Choose Remove on a row.
+3. Read the confirmation for that folder, then choose Remove folder contents, or Cancel.
+
+Poo empties the folder in place and keeps the folder itself. Files in use are skipped and counted. Links and junctions are removed as links and never followed. Removal only runs on these fixed locations and refuses if the folder moved or is redirected.
 
 | Folder | What you lose |
 | --- | --- |
@@ -23,11 +65,44 @@ Choose Review on a category, then Remove on a row. Poo shows one confirmation fo
 | Codex worktrees | Files that Git ignores, such as `.env`. Poo runs Git in every worktree first and removes nothing unless all of them have no uncommitted changes and no commits missing from a remote. It then runs `git worktree prune` in the main repositories. |
 | Device backups | Every Apple device backup in the folder. This cannot be restored. |
 
-Inspect Docker also offers unused images, unnamed volumes and all unused volumes, each with its own confirmation. Volume removal has no age filter because Docker has none. Compact disk stops Docker Desktop and every WSL distribution, asks Windows for administrator rights, runs diskpart `compact vdisk` on the Docker disk file, and starts Docker again if it was running. Compacting deletes nothing inside Docker. It returns space that earlier removals freed.
+## Docker
+
+Choose Inspect Docker in Containers & VMs. It runs a read-only `system df` query against the local Docker Desktop Linux pipe. After a successful inspection Poo offers these removals, each with its own confirmation:
+
+| Button | What Docker removes |
+| --- | --- |
+| Build cache | Build cache on the default builder that is older than the minimum age. |
+| Dangling images | Untagged, unused images older than the minimum age. |
+| Unused images | Every image that no container uses and that is older than the minimum age. |
+| Unnamed volumes | Unnamed volumes that no container uses. |
+| All unused volumes | Every volume that no container uses, named ones included. These often hold databases. |
+
+Docker picks the matching items when the command runs, so Poo cannot list them first. Volume removal has no age filter because Docker has none. Poo never removes containers.
+
+Removing data inside Docker does not shrink the Docker disk file on Windows. Compact disk does that:
+
+1. It stops Docker Desktop and every WSL distribution, so running containers stop.
+2. It asks Windows for administrator rights.
+3. It runs diskpart `compact vdisk` on the Docker disk file. A console window shows progress for several minutes.
+4. It starts Docker Desktop again if it was running.
+
+Compacting deletes nothing inside Docker. It works with Docker stopped and does not need an inspection first.
+
+## What the numbers mean
+
+- The main window uses decimal GB and reports available space on the profile volume.
+- Docker Desktop storage uses Windows allocated bytes, with logical size shown separately. Other folders use logical sizes.
+- Hard links and redirected folders can distort the breakdown. Other files is an estimate.
+- Docker estimates overlap and are excluded from the cleanup total.
+- The blue segment has a three-pixel minimum for visibility. The numeric label is the eligible logical size.
+- Last modified is the newest file modification in the folder. Last use is unknown because Windows access times cannot establish actual use.
+- The completion report shows the observed free-space change on the profile volume, which can include concurrent writes.
 
 ## Scope
 
-The main window uses decimal GB and reports available space on the profile volume. Docker Desktop storage uses Windows allocated bytes, with logical size shown separately. Other folders use logical sizes. Hard links and redirected folders can distort the breakdown. Inspect Docker runs a read-only system df query against the local Docker Desktop Linux pipe. Docker estimates overlap and are excluded from the cleanup total. Other files is an estimate. A scan covers known default locations, including direct projects under source/repos, Codex worktrees and Apple/MobileSync/Backup. No container removal, backup restoration or tray integration is included. Browse and category views reuse the same list with full paths. Fonts and icons come from Windows.
+A scan covers known default locations, including direct projects under source/repos, Codex worktrees and Apple/MobileSync/Backup. Browse and category views reuse the same list with full paths. Ask copies a question with bucket totals to the clipboard when requested, with no paths or file names. Fonts and icons come from Windows.
+
+Not included: container removal, per-device backup review, backup restoration and tray integration.
 
 ## Isolated Windows UI test
 
