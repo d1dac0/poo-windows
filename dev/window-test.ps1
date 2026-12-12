@@ -199,6 +199,13 @@ try{
     if(Test-Path $temp){throw 'Fixture Temp removal did not finish'}
     if(!(Test-Path (Split-Path $temp))){throw 'The Temp folder itself must stay'}
     if(@(Get-ChildItem $profileDir -Recurse -File -Filter 'keep.*').Count -ne 3){throw 'Removal touched another folder'}
+    $history=Get-Content -LiteralPath (Join-Path $local 'Poo\cleanup.tsv')
+    if($history.Count -ne 2 -or $history[0] -notmatch '\tClean\t2\t0\t' -or $history[1] -notmatch '\tRemove\t1\t0\t'){
+        throw 'Unexpected cleanup history in fixture'
+    }
+    Send-PooPointer 177 58 0 $true
+    Save-PooCapture 'history'
+    Test-ChangedCapture removed history
 } finally {
     if($child -and !$child.HasExited){$child.Kill();$child.WaitForExit()}
     if($oldDpi -ne [IntPtr]::Zero){[void][PooTestWindow]::SetThreadDpiAwarenessContext($oldDpi)}

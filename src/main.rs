@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod docker;
+mod history;
 mod remove;
 mod scan;
 use gpui::{prelude::*, *};
@@ -61,6 +62,7 @@ struct Poo {
     docker_inspected: bool,
     docker_review: Option<(docker::Action, u64)>,
     report: String,
+    history: Option<String>,
     week: bool,
     expanded: Option<usize>,
     ask: bool,
@@ -182,7 +184,12 @@ impl Poo {
     }
     /// Opens the confirmation for emptying one known folder. Nothing is deleted here.
     fn confirm_removal(&mut self, id: usize) {
-        if self.busy || !self.items.get(id).is_some_and(|i| remove::kind(&i.title).is_some()) {
+        if self.busy
+            || !self
+                .items
+                .get(id)
+                .is_some_and(|i| remove::kind(&i.title).is_some())
+        {
             return;
         }
         self.cancel();
@@ -231,6 +238,7 @@ impl Poo {
         cx.notify();
         self.docker_review = None;
         self.docker_inspected = false;
+        self.history = None;
         self.report.clear();
         self.items.clear();
         let drive = std::env::var_os("USERPROFILE").unwrap_or_default();
@@ -244,21 +252,17 @@ impl Poo {
             let folder = removal.map(|(title, path)| remove::run(&title, &path));
             let skipped = scan::clean(plan, days);
             let report = if delete {
-                let delta = before
+                let observed = before
                     .zip(fs2::available_space(&drive).ok())
-                    .map(|(a, b)| {
-                        format!("{}{}", if b >= a { "+" } else { "−" }, fmt(a.abs_diff(b)))
-                    })
-                    .unwrap_or_else(|| "unavailable".into());
+                    .map(|(a, b)| i128::from(b) - i128::from(a));
                 match folder {
                     Some(Err(why)) => format!("Nothing removed. {why}"),
-                    Some(Ok((removed, skipped))) => format!(
-                        "{removed} removed · {skipped} skipped · Observed change in free space {delta}"
-                    ),
-                    None => format!(
-                        "{} removed · {skipped} skipped · Observed change in free space {delta}",
-                        count - skipped
-                    ),
+                    Some(Ok((removed, missed))) => {
+                        history::report("Remove", removed, missed, observed)
+                    }
+                    None => {
+                        history::report("Clean", (count - skipped) as u64, skipped as u64, observed)
+                    }
                 }
             } else {
                 String::new()
@@ -481,6 +485,29 @@ impl Render for Poo {
                     )),
             )
             .child(
+                self.button(
+                    cx,
+                    102,
+                    if self.history.is_some() {
+                        "Hide history"
+                    } else {
+                        "History"
+                    },
+                    false,
+                    true,
+                )
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.history = if s.history.is_some() {
+                        None
+                    } else {
+                        Some(history::recent())
+                    };
+                    s.ask = false;
+                    s.plans = false;
+                    cx.notify()
+                })),
+            )
+            .child(
                 row()
                     .id("refresh")
                     .bg(rgb(0xffffff))
@@ -517,6 +544,7 @@ impl Render for Poo {
             .id((
                 "body",
                 self.page
+                    + if self.history.is_some() { 80 } else { 0 }
                     + if self.ask { 40 } else { 0 }
                     + if self.review.is_some() { 20 } else { 0 }
                     + if self.removing.is_some() { 80 } else { 0 },
@@ -528,6 +556,9 @@ impl Render for Poo {
             .pt(px(16.))
             .pb(px(25.))
             .gap(px(14.));
+        if let Some(log) = &self.history {
+            body=body.child(col().gap_2().p_3().rounded_lg().bg(rgb(CARD)).flex_shrink_0().child(bold("Recent file cleanups",14.)).child(label("Observed free-space changes include other disk activity. Docker operations are excluded.",12.,GRAY)).child(label(log.clone(),12.,0x35383c)));
+        }
         if !self.report.is_empty() {
             body = body.child(bold(self.report.clone(), 13.))
         }
@@ -573,19 +604,22 @@ impl Render for Poo {
                     .whitespace_normal(),
                 )
                 .child(
-                    col().bg(rgb(0xfff5e8)).rounded_lg().p_3().child(
-                        label(remove::caution(kind), 12., 0x654927).whitespace_normal(),
-                    ),
+                    col()
+                        .bg(rgb(0xfff5e8))
+                        .rounded_lg()
+                        .p_3()
+                        .child(label(remove::caution(kind), 12., 0x654927).whitespace_normal()),
                 )
                 .child(
                     row()
                         .gap(px(8.))
-                        .child(self.button(cx, 3, "Cancel", false, true).on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.cancel();
-                                cx.notify()
-                            }),
-                        ))
+                        .child(
+                            self.button(cx, 3, "Cancel", false, true)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.cancel();
+                                    cx.notify()
+                                })),
+                        )
                         .child(
                             self.button(cx, 4, "Remove folder contents", true, true)
                                 .on_click(cx.listener(|s, _, _, cx| s.refresh(true, cx))),
@@ -799,6 +833,11 @@ impl Render for Poo {
                     let (_, glyph, color) = GROUPS[i.group];
                     let path = i.path.clone();
                     let detail = details(i);
+                    let name = if i.stale_project(self.days()) {
+                        format!("{}  ·  No output changes in {} days", i.title, self.days())
+                    } else {
+                        i.title.clone()
+                    };
                     let show_path = self.page != 0 || expanded;
                     let summary = format!(
                         "{} total · {} eligible · {} kept",
@@ -840,7 +879,7 @@ impl Render for Poo {
                                         col()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(label(i.title.clone(), 13., 0x222222).truncate())
+                                            .child(label(name, 13., 0x222222).truncate())
                                             .child(label(detail, 11., GRAY).truncate())
                                             .when(expanded, |d| {
                                                 d.child(label(summary, 11., 0x404045))
@@ -894,7 +933,46 @@ impl Render for Poo {
                                     cx.notify();
                                 }
                             })),
-                    )
+                    );
+                    if (expanded || self.page == 5 || self.page == 14)
+                        && !i.review_entries.is_empty()
+                    {
+                        let backups = i.title == "Device backups";
+                        list = list.child(
+                            bold(
+                                if backups {
+                                    "Individual backups · review only"
+                                } else {
+                                    "Largest old Temp files · review only · 100 MB or more"
+                                },
+                                12.,
+                            )
+                            .mx_3()
+                            .mt_2(),
+                        );
+                        for entry in &i.review_entries {
+                            let relative = entry.path.strip_prefix(&i.path).unwrap_or(&entry.path);
+                            let date = entry
+                                .modified
+                                .map(|t| {
+                                    chrono::DateTime::<chrono::Local>::from(t)
+                                        .format("%Y-%m-%d")
+                                        .to_string()
+                                })
+                                .unwrap_or_else(|| "unknown".into());
+                            list = list.child(
+                                col()
+                                    .mx_3()
+                                    .my_1()
+                                    .child(label(relative.display().to_string(), 12., 0x263043))
+                                    .child(label(
+                                        format!("{} · Last modified {date}", fmt(entry.bytes)),
+                                        11.,
+                                        GRAY,
+                                    )),
+                            );
+                        }
+                    }
                 }
                 let mut section = row().gap_2().child(bold(GROUPS[part].0, 13.).flex_1());
                 if part == 3 {
@@ -979,17 +1057,23 @@ impl Render for Poo {
                                         .bg(rgb(0xfff5e8))
                                         .rounded_lg()
                                         .p_3()
-                                        .child(bold(action.description(days), 13.).whitespace_normal())
-                                        .child(label(action.caution(), 12., 0x654927).whitespace_normal())
+                                        .child(
+                                            bold(action.description(days), 13.).whitespace_normal(),
+                                        )
+                                        .child(
+                                            label(action.caution(), 12., 0x654927)
+                                                .whitespace_normal(),
+                                        )
                                         .child(
                                             row()
                                                 .gap_2()
-                                                .child(self.button(cx, 87, "Cancel", false, true).on_click(
-                                                    cx.listener(|s, _, _, cx| {
-                                                        s.docker_review = None;
-                                                        cx.notify()
-                                                    }),
-                                                ))
+                                                .child(
+                                                    self.button(cx, 87, "Cancel", false, true)
+                                                        .on_click(cx.listener(|s, _, _, cx| {
+                                                            s.docker_review = None;
+                                                            cx.notify()
+                                                        })),
+                                                )
                                                 .child(
                                                     self.button(
                                                         cx,

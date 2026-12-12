@@ -23,6 +23,7 @@ pub struct File {
 }
 #[derive(Default)]
 pub struct Item {
+    pub review_entries: Vec<ReviewEntry>,
     pub logical_disk: Option<u64>,
     pub title: String,
     pub group: usize,
@@ -33,7 +34,37 @@ pub struct Item {
     pub count: u64,
     pub modified: Option<SystemTime>,
 }
+pub struct ReviewEntry {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub modified: Option<SystemTime>,
+}
 impl Item {
+    pub fn stale_project(&self, days: u64) -> bool {
+        !self.incomplete
+            && matches!(self.group, 1 | 6)
+            && self
+                .path
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|dir| dir.ends_with("repos"))
+            && self.modified.is_some_and(|t| older(t, days))
+    }
+    fn record_temp(&mut self, path: PathBuf, bytes: u64, modified: SystemTime) {
+        let pos = self.review_entries.partition_point(|e| e.bytes >= bytes);
+        if pos < 10 {
+            self.review_entries.insert(
+                pos,
+                ReviewEntry {
+                    path,
+                    bytes,
+                    modified: Some(modified),
+                },
+            );
+            self.review_entries.truncate(10);
+        }
+    }
+
     pub fn eligible(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
@@ -176,7 +207,24 @@ fn walk(i: &mut Item, p: &Path, clean: bool, days: u64) {
             continue;
         }
         if m.is_dir() {
-            walk(i, &e.path(), clean, days)
+            if i.title == "Device backups" && p == i.path {
+                let mut backup = Item {
+                    path: e.path(),
+                    ..Default::default()
+                };
+                walk(&mut backup, &e.path(), false, days);
+                i.size += backup.size;
+                i.count += backup.count;
+                i.modified = i.modified.max(backup.modified);
+                i.incomplete |= backup.incomplete;
+                i.review_entries.push(ReviewEntry {
+                    path: e.path(),
+                    bytes: backup.size,
+                    modified: backup.modified,
+                });
+            } else {
+                walk(i, &e.path(), clean, days)
+            }
         } else if m.is_file() {
             i.count += 1;
             if i.group == 3 {
@@ -190,6 +238,13 @@ fn walk(i: &mut Item, p: &Path, clean: bool, days: u64) {
                 i.size += m.len();
             }
             i.modified = i.modified.max(m.modified().ok());
+            if i.title == "Temporary files"
+                && m.len() >= 100_000_000
+                && let Ok(t) = m.modified()
+                && older(t, days)
+            {
+                i.record_temp(e.path(), m.len(), t)
+            }
             if clean
                 && (i.group != 1 || i.path.ends_with("target"))
                 && m.len() > 0
@@ -378,12 +433,13 @@ fn scan_with_workers(days: u64, workers: usize, mut emit: impl FnMut(Item)) {
                         continue;
                     }
                     let mut i = Item {
-                        title: title,
+                        title,
                         group,
                         path: path.clone(),
                         ..Default::default()
                     };
                     walk(&mut i, &path, clean, days);
+                    i.review_entries.sort_by_key(|e| std::cmp::Reverse(e.bytes));
                     if i.incomplete
                         || (i.group == 1
                             && (!i.modified.is_some_and(|t| older(t, days))
@@ -631,4 +687,54 @@ fn benchmark_scan() {
             start.elapsed()
         );
     }
+}
+
+#[test]
+fn review_only_backup_breakdown() {
+    let root = std::env::temp_dir().join(format!("poo-test-backups-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for name in ["first", "second"] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::write(root.join(name).join("data"), b"test").unwrap();
+    }
+    let mut i = Item {
+        path: root.clone(),
+        title: "Device backups".into(),
+        ..Default::default()
+    };
+    walk(&mut i, &root, false, 7);
+    assert_eq!((i.size, i.count, i.eligible()), (8, 2, 0));
+    assert_eq!(i.review_entries.len(), 2);
+    assert!(
+        i.review_entries
+            .iter()
+            .all(|r| r.bytes == 4 && r.modified.is_some())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn only_the_ten_largest_old_temp_entries_are_listed() {
+    let mut i = Item::default();
+    for n in 0..16 {
+        i.record_temp(PathBuf::from(format!("{n}")), n, SystemTime::now());
+    }
+    assert_eq!(i.review_entries.len(), 10);
+    assert_eq!(i.review_entries[0].bytes, 15);
+    assert_eq!(i.review_entries[9].bytes, 6);
+    assert_eq!(i.eligible(), 0);
+}
+
+#[test]
+fn old_build_output_does_not_prove_inactivity() {
+    let mut i = Item {
+        group: 6,
+        path: PathBuf::from("source/repos/demo/node_modules"),
+        modified: Some(SystemTime::now() - Duration::from_secs(15 * 86400)),
+        ..Default::default()
+    };
+    assert!(i.stale_project(7));
+    assert!(!i.stale_project(30));
+    i.incomplete = true;
+    assert!(!i.stale_project(7));
 }
