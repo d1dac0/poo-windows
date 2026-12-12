@@ -15,14 +15,48 @@ pub const GROUPS: [(&str, &str, u32); 9] = [
     ("Worktrees", "\u{e8ab}", 0x9754ff),
     ("Logs, temp & trash", "\u{e74d}", 0xf6af00),
 ];
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Identity(u32, u32, u32);
+fn identity(handle: &fs::File) -> Option<Identity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // The file is open for this call. Windows fills every field on success.
+    let data = unsafe {
+        if GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) == 0 {
+            return None;
+        }
+        info.assume_init()
+    };
+    if data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    Some(Identity(
+        data.dwVolumeSerialNumber,
+        data.nFileIndexHigh,
+        data.nFileIndexLow,
+    ))
+}
+fn snapshot(path: &Path) -> Option<Identity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    identity(&file)
+}
 #[derive(Clone)]
 pub struct File {
+    id: Identity,
     pub path: PathBuf,
     modified: SystemTime,
     pub size: u64,
 }
 #[derive(Default)]
 pub struct Item {
+    pub root_id: Option<Identity>,
     pub review_entries: Vec<ReviewEntry>,
     pub logical_disk: Option<u64>,
     pub title: String,
@@ -40,6 +74,11 @@ pub struct ReviewEntry {
     pub modified: Option<SystemTime>,
 }
 impl Item {
+    pub fn original_folder(&self) -> bool {
+        self.root_id.is_some()
+            && allowed(&self.path, &self.path)
+            && self.root_id == snapshot(&self.path)
+    }
     pub fn stale_project(&self, days: u64) -> bool {
         !self.incomplete
             && matches!(self.group, 1 | 6)
@@ -256,7 +295,11 @@ fn walk(i: &mut Item, p: &Path, clean: bool, days: u64) {
                 if !generated(i, &e.path()) {
                     continue;
                 }
+                let Some(id) = snapshot(&e.path()) else {
+                    continue;
+                };
                 i.files.push(File {
+                    id,
                     path: e.path(),
                     modified,
                     size: m.len(),
@@ -317,7 +360,8 @@ fn remove_unchanged(f: &File) -> bool {
     let Ok(m) = handle.metadata() else {
         return false;
     };
-    if !m.is_file()
+    if identity(&handle) != Some(f.id)
+        || !m.is_file()
         || m.file_attributes() & 0x400 != 0
         || m.len() != f.size
         || m.modified().ok() != Some(f.modified)
@@ -433,6 +477,7 @@ fn scan_with_workers(days: u64, workers: usize, mut emit: impl FnMut(Item)) {
                         continue;
                     }
                     let mut i = Item {
+                        root_id: snapshot(&path),
                         title,
                         group,
                         path: path.clone(),
@@ -474,6 +519,7 @@ fn guarded_cleanup() {
     walk(&mut i, &dir, true, 30);
     assert_eq!(i.eligible(), 0);
     let mut f = File {
+        id: snapshot(&p).unwrap(),
         path: p.clone(),
         size: 3,
         modified: fs::metadata(&p).unwrap().modified().unwrap(),
@@ -737,4 +783,63 @@ fn old_build_output_does_not_prove_inactivity() {
     assert!(!i.stale_project(30));
     i.incomplete = true;
     assert!(!i.stale_project(7));
+}
+
+#[test]
+fn replaced_folder_locked_file_and_junction_are_skipped() {
+    use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
+    let base = std::env::temp_dir().join(format!("poo-guard-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let root = base.join("cache");
+    let outside = base.join("outside");
+    fs::create_dir(&root).unwrap();
+    let path = root.join("same.log");
+    let write = || {
+        fs::write(&path, "data").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+    };
+    write();
+    let mut item = Item {
+        title: "npm logs".into(),
+        path: root.clone(),
+        root_id: snapshot(&root),
+        ..Default::default()
+    };
+    walk(&mut item, &root, true, 30);
+    assert_eq!(item.eligible(), 4);
+    let attempt = || clean(vec![(root.clone(), item.files.clone())], 30);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    assert_eq!(attempt(), 1);
+    drop(lock);
+    assert!(item.original_folder());
+    fs::rename(&root, &outside).unwrap();
+    fs::create_dir(&root).unwrap();
+    write();
+    assert!(!item.original_folder());
+    assert_eq!(attempt(), 1);
+    assert!(path.exists());
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&root).unwrap();
+    let result=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","New-Item -ItemType Junction -Path $env:POO_LINK -Target $env:POO_TARGET -ErrorAction Stop | Out-Null"]).env("POO_LINK",&root).env("POO_TARGET",&outside).creation_flags(0x08000000).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!item.original_folder());
+    assert_eq!(attempt(), 1);
+    assert_eq!(fs::read(outside.join("same.log")).unwrap(), b"data");
+    fs::remove_dir(&root).unwrap();
+    fs::remove_file(outside.join("same.log")).unwrap();
+    fs::remove_dir(outside).unwrap();
+    fs::remove_dir(base).unwrap();
 }

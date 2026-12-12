@@ -216,10 +216,13 @@ fn finish(mut command: Command, seconds: u64) -> bool {
 }
 fn disk() -> Option<std::path::PathBuf> {
     let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    ["Docker/wsl/disk/docker_data.vhdx", "Docker/wsl/data/ext4.vhdx"]
-        .iter()
-        .map(|p| local.join(p).components().collect::<std::path::PathBuf>())
-        .find(|p| p.is_file())
+    [
+        "Docker/wsl/disk/docker_data.vhdx",
+        "Docker/wsl/data/ext4.vhdx",
+    ]
+    .iter()
+    .map(|p| local.join(p).components().collect::<std::path::PathBuf>())
+    .find(|p| p.is_file())
 }
 /// The elevated step. Commands go to diskpart on standard input, so no script file exists
 /// that another process could swap before it runs as administrator.
@@ -334,16 +337,23 @@ fn compact_commands_are_fixed() {
     assert_eq!(encoded("hi"), "aABpAA==");
     assert_eq!(encoded("a"), "YQA=");
     assert_eq!(encoded("abc"), "YQBiAGMA");
-    let script = compact_script(r"C:\Users\Example\AppData\Local\Docker\wsl\disk\docker_data.vhdx")
-        .unwrap();
-    assert!(script.starts_with(
-        r"$f='C:\Users\Example\AppData\Local\Docker\wsl\disk\docker_data.vhdx'"
-    ));
-    assert!(script.contains("'attach vdisk readonly','compact vdisk','detach vdisk' | diskpart.exe"));
+    let script =
+        compact_script(r"C:\Users\Example\AppData\Local\Docker\wsl\disk\docker_data.vhdx").unwrap();
+    assert!(
+        script.starts_with(r"$f='C:\Users\Example\AppData\Local\Docker\wsl\disk\docker_data.vhdx'")
+    );
+    assert!(
+        script.contains("'attach vdisk readonly','compact vdisk','detach vdisk' | diskpart.exe")
+    );
     for word in ["delete", "clean", "format", "expand", "merge"] {
         assert!(!script.to_lowercase().contains(word));
     }
-    for bad in [r"C:\a'b.vhdx", "C:\\a\"b.vhdx", r"C:\$(calc).vhdx", "C:\\a\nb.vhdx"] {
+    for bad in [
+        r"C:\a'b.vhdx",
+        "C:\\a\"b.vhdx",
+        r"C:\$(calc).vhdx",
+        "C:\\a\nb.vhdx",
+    ] {
         assert!(compact_script(bad).is_none());
     }
 }
@@ -352,13 +362,27 @@ fn volume_and_image_prunes_are_explicit() {
     use Action::*;
     assert_eq!(
         UnusedImages.args(30),
-        ["image", "prune", "--all", "--filter", "until=720h", "--force"]
+        [
+            "image",
+            "prune",
+            "--all",
+            "--filter",
+            "until=720h",
+            "--force"
+        ]
     );
     assert_eq!(AnonymousVolumes.args(7), ["volume", "prune", "--force"]);
-    assert_eq!(UnusedVolumes.args(7), ["volume", "prune", "--all", "--force"]);
+    assert_eq!(
+        UnusedVolumes.args(7),
+        ["volume", "prune", "--all", "--force"]
+    );
     assert!(Compact.args(30).is_empty());
     for a in [UnusedImages, AnonymousVolumes, UnusedVolumes] {
-        assert!(!a.args(30).iter().any(|v| matches!(*v, "container" | "system")));
+        assert!(
+            !a.args(30)
+                .iter()
+                .any(|v| matches!(*v, "container" | "system"))
+        );
     }
 }
 #[test]

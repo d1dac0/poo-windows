@@ -22,8 +22,18 @@ const ROOTS: [(&str, Kind, bool, &str); 8] = [
     ("Cargo registry", Kind::Cache, false, ".cargo/registry"),
     ("NuGet packages", Kind::Cache, false, ".nuget/packages"),
     ("Temporary files", Kind::Temp, true, "Temp"),
-    ("Codex worktrees", Kind::Worktrees, false, ".codex/worktrees"),
-    ("Device backups", Kind::Backups, false, "Apple/MobileSync/Backup"),
+    (
+        "Codex worktrees",
+        Kind::Worktrees,
+        false,
+        ".codex/worktrees",
+    ),
+    (
+        "Device backups",
+        Kind::Backups,
+        false,
+        "Apple/MobileSync/Backup",
+    ),
 ];
 pub fn kind(title: &str) -> Option<Kind> {
     ROOTS.iter().find(|r| r.0 == title).map(|r| r.1)
@@ -292,7 +302,12 @@ fn keeps_worktrees_with_unsaved_work() {
     let main = home.join("main");
     fs::create_dir_all(root.join("issue-1")).unwrap();
     let run = |dir: &Path, args: &[&str]| {
-        let identity = ["-c", "user.name=Poo", "-c", "user.email=poo@example.invalid"];
+        let identity = [
+            "-c",
+            "user.name=Poo",
+            "-c",
+            "user.email=poo@example.invalid",
+        ];
         assert!(
             git(Some(dir), &[&identity[..], args].concat()).is_some(),
             "git {args:?}"
@@ -303,10 +318,20 @@ fn keeps_worktrees_with_unsaved_work() {
     fs::write(main.join("a.txt"), "a").unwrap();
     run(&main, &["add", "a.txt"]);
     run(&main, &["commit", "-q", "-m", "first"]);
-    run(&main, &["remote", "add", "origin", remote.to_str().unwrap()]);
     run(
         &main,
-        &["worktree", "add", "-q", "-b", "work", tree.to_str().unwrap()],
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    run(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "work",
+            tree.to_str().unwrap(),
+        ],
     );
     let remove = || run_in("Codex worktrees", &root, &home, &local);
 
@@ -327,6 +352,12 @@ fn keeps_worktrees_with_unsaved_work() {
     assert_eq!(skipped, 0);
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     assert!(main.join("a.txt").exists());
-    assert_eq!(git(Some(&main), &["worktree", "list"]).unwrap().lines().count(), 1);
+    assert_eq!(
+        git(Some(&main), &["worktree", "list"])
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     fs::remove_dir_all(home).unwrap();
 }

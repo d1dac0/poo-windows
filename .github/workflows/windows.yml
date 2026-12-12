@@ -1,0 +1,16 @@
+name: Windows
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust with rustfmt
+        shell: pwsh
+        run: rustup toolchain install (Get-Content rust-toolchain -Raw).Trim() --profile minimal --component rustfmt
+      - run: cargo fmt --check
+      - run: cargo build --locked
+      - run: cargo test --locked
