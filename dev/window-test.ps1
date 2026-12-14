@@ -1,5 +1,5 @@
-# Runs only the Poo test instance created here. No desktop capture or input fallback.
-param([switch]$Portable)
+﻿# Runs only the Poo test instance created here. No desktop capture or input fallback.
+param([switch]$Portable,[ValidateSet(100,125,150,200)][int]$ScalePercent=100)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 if (-not ('PooTestWindow' -as [type])) {
@@ -132,6 +132,8 @@ $start.UseShellExecute=$false
 $start.CreateNoWindow=$true
 $start.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
 $start.EnvironmentVariables['POO_WINDOW_TEST']='1'
+# Other scales are emulated inside the test process, so the monitor and system settings stay as they are.
+if($ScalePercent -ne 100){$start.EnvironmentVariables['POO_TEST_DPI']=[string](96*$ScalePercent/100)}
 $start.EnvironmentVariables['USERPROFILE']=$profileDir
 $start.EnvironmentVariables['LOCALAPPDATA']=$local
 $child=$null
@@ -150,6 +152,10 @@ try{
     Save-PooCapture 'overview'
     $r=[PooTestWindow]::Bounds($handle,$child.Id)
     $scale=[PooTestWindow]::GetDpiForWindow($handle)/96.0
+    if($ScalePercent -ne 100){
+        $scale=$ScalePercent/100
+        if($r.right -lt 1200*$scale){throw "Emulated $ScalePercent% scale was not applied: $($r.right) px wide"}
+    }
     function Send-PooPointer([int]$Right,[int]$Top,[int]$Wheel=0,[bool]$Click=$false){
         [PooTestWindow]::Pointer($handle,$child.Id,[int]($r.right-$Right*$scale),[int]($Top*$scale),$Wheel,$Click)
     }
@@ -190,6 +196,10 @@ try{
     Start-Sleep -Milliseconds 900
     Save-PooCapture 'result'
     if((Test-Path $logs) -or (Test-Path $cache)){throw 'Fixture cleanup did not finish'}
+    # The result card stays until it is dismissed. Enter closes it like Done.
+    [PooTestWindow]::Key($handle,$child.Id,0x0d)
+    Save-PooCapture 'after'
+    Test-ChangedCapture result after
     if(@(Get-ChildItem $profileDir -Recurse -File -Filter 'keep.*').Count -ne 4){throw 'Protected fixture missing'}
     # Whole-folder removal: Review, Remove, Cancel, then Remove and confirm on the fixture Temp.
     $temp=Join-Path $local 'Temp\keep.txt'
@@ -206,9 +216,10 @@ try{
     Start-Sleep -Milliseconds 250
     Send-PooPointer 84 392 0 $true
     Start-Sleep -Milliseconds 250
-    [PooTestWindow]::Pointer($handle,$child.Id,[int](445*$scale),[int](263*$scale),0,$true)
+    [PooTestWindow]::Pointer($handle,$child.Id,[int](445*$scale),[int](232*$scale),0,$true)
     Start-Sleep -Milliseconds 900
     Save-PooCapture 'removed'
+    [PooTestWindow]::Key($handle,$child.Id,0x0d)
     if(Test-Path $temp){throw 'Fixture Temp removal did not finish'}
     if(!(Test-Path (Split-Path $temp))){throw 'The Temp folder itself must stay'}
     if(@(Get-ChildItem $profileDir -Recurse -File -Filter 'keep.*').Count -ne 3){throw 'Removal touched another folder'}
@@ -219,6 +230,36 @@ try{
     Send-PooPointer 177 58 0 $true
     Save-PooCapture 'history'
     Test-ChangedCapture removed history
+    Send-PooPointer 177 58 0 $true
+    # Browse: keyboard selection, details panel, Escape, filter chips and collapsing a group.
+    function Send-PooLeft([int]$Left,[int]$Top,[int]$Wheel=0,[bool]$Click=$false){
+        [PooTestWindow]::Pointer($handle,$child.Id,[int]($Left*$scale),[int]($Top*$scale),$Wheel,$Click)
+    }
+    Send-PooLeft 68 133 0 $true
+    Save-PooCapture 'browse'
+    [PooTestWindow]::Key($handle,$child.Id,0x28)
+    Save-PooCapture 'browse-select'
+    Test-ChangedCapture browse browse-select
+    [PooTestWindow]::Key($handle,$child.Id,0x23)
+    Save-PooCapture 'browse-end'
+    Test-ChangedCapture browse-select browse-end
+    [PooTestWindow]::Key($handle,$child.Id,0x1b)
+    Save-PooCapture 'browse-escape'
+    Test-ChangedCapture browse-end browse-escape
+    Send-PooLeft 636 109 0 $true
+    Save-PooCapture 'browse-filter'
+    Test-ChangedCapture browse-escape browse-filter
+    Send-PooLeft 326 109 0 $true
+    Start-Sleep -Milliseconds 250
+    Send-PooLeft 360 153 0 $true
+    Save-PooCapture 'browse-collapse'
+    Test-ChangedCapture browse-escape browse-collapse
+    Send-PooLeft 360 153 0 $true
+    Save-PooCapture 'browse-expand'
+    if((Get-FileHash (Join-Path $run 'browse-escape.png')).Hash -ne (Get-FileHash (Join-Path $run 'browse-expand.png')).Hash){
+        throw 'Expanding the group did not restore the list'
+    }
+    if(@(Get-ChildItem $profileDir -Recurse -File -Filter 'keep.*').Count -ne 3){throw 'Browse changed a fixture'}
 } finally {
     if($child -and !$child.HasExited){$child.Kill();$child.WaitForExit()}
     if($oldDpi -ne [IntPtr]::Zero){[void][PooTestWindow]::SetThreadDpiAwarenessContext($oldDpi)}

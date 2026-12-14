@@ -9,7 +9,8 @@ gpui = "0.3.0"
 fs2 = "0.4"
 gpui_platform = "0.3.0"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+raw-window-handle = "0.6"
 
 [profile.dev]
 debug = 0
