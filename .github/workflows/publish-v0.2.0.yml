@@ -1,0 +1,69 @@
+# One-time release: create release-publish/v0.2.0 at the tested main commit.
+name: Publish Poo v0.2.0
+on: create
+permissions:
+  contents: read
+concurrency:
+  group: publish-poo-v0.2.0-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  package:
+    if: github.event.ref_type == 'branch' && github.event.ref == 'release-publish/v0.2.0' && github.repository == 'd1dac0/poo-windows'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned Rust with rustfmt
+        shell: pwsh
+        run: rustup toolchain install (Get-Content rust-toolchain -Raw).Trim() --profile minimal --component rustfmt
+      - name: Verify release commit and version
+        shell: pwsh
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw "Release commit is not on main." }
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if (($metadata.packages | Where-Object name -eq 'poo-windows').version -ne '0.2.0') { throw "Unexpected crate version." }
+      - run: cargo fmt --check
+      - run: cargo test --locked --release --target x86_64-pc-windows-msvc
+      - run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Package executable and checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist
+          $exe = 'Poo-v0.2.0-windows-x64.exe'
+          Copy-Item target/x86_64-pc-windows-msvc/release/poo-windows.exe (Join-Path dist $exe)
+          Copy-Item LICENSE dist/LICENSE.txt
+          $hash = (Get-FileHash (Join-Path dist $exe) -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          if (-not (Get-Item (Join-Path dist $exe)).Length) { throw "Executable is empty." }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poo-v0.2.0-windows-x64
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: poo-v0.2.0-windows-x64
+          path: dist
+      - name: Verify and publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          gh release create v0.2.0 --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
+            --title "Poo for Windows v0.2.0" --notes-file docs/release-v0.2.0.md \
+            dist/Poo-v0.2.0-windows-x64.exe dist/SHA256SUMS.txt dist/LICENSE.txt
