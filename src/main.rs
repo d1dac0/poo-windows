@@ -3,8 +3,34 @@ mod docker;
 mod history;
 mod remove;
 mod scan;
+mod view;
 use gpui::{prelude::*, *};
 use scan::{GROUPS, Item};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+/// One step of a running cleanup.
+struct Progress {
+    done: usize,
+    total: usize,
+    current: String,
+    freed: i128,
+}
+/// What a finished cleanup did, shown until the user chooses Done.
+struct Outcome {
+    removed: u64,
+    skipped: u64,
+    left: usize,
+    before: Option<u64>,
+    after: Option<u64>,
+    error: Option<String>,
+    notes: Vec<String>,
+}
+enum Step {
+    Started(Progress),
+    Finished(Outcome),
+}
 const BLUE: u32 = 0x007aff;
 const GRAY: u32 = 0x808083;
 const CARD: u32 = 0xf7f7f8;
@@ -70,6 +96,13 @@ struct Poo {
     hidden: bool,
     review: Option<Vec<usize>>,
     removing: Option<usize>,
+    filter: view::Filter,
+    selected: Option<usize>,
+    collapsed: [bool; 9],
+    list: ScrollHandle,
+    progress: Option<Progress>,
+    outcome: Option<Outcome>,
+    stop: Arc<AtomicBool>,
     status: String,
     free: u64,
     total: u64,
@@ -230,7 +263,11 @@ impl Poo {
         if delete && let Some(ids) = self.review.take() {
             for id in ids {
                 let i = &mut self.items[id];
-                plan.push((i.path.clone(), std::mem::take(&mut i.files)))
+                plan.push((
+                    i.title.clone(),
+                    i.path.clone(),
+                    std::mem::take(&mut i.files),
+                ))
             }
         }
         let removal = self
@@ -240,6 +277,8 @@ impl Poo {
             .and_then(|id| self.items.get(id))
             .map(|i| (i.title.clone(), i.path.clone()));
         self.review = None;
+        self.selected = None;
+        self.outcome = None;
         self.busy = true;
         self.status = if delete {
             "Cleaning…"
@@ -247,6 +286,12 @@ impl Poo {
             "Scanning… "
         }
         .into();
+        self.progress = delete.then(|| Progress {
+            done: 0,
+            total: plan.len() + usize::from(removal.is_some()),
+            current: String::new(),
+            freed: 0,
+        });
         cx.notify();
         self.docker_review = None;
         self.docker_inspected = false;
@@ -257,28 +302,19 @@ impl Poo {
         self.free = fs2::available_space(&drive).unwrap_or(0);
         self.total = fs2::total_space(&drive).unwrap_or(0);
         let (tx, rx) = async_channel::unbounded();
+        let (steps, progress) = async_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = stop.clone();
         let days = self.days();
         let task = cx.background_executor().spawn(async move {
-            let count: usize = plan.iter().map(|(_, files)| files.len()).sum();
-            let before = fs2::available_space(&drive).ok();
-            let folder = removal.map(|(title, path)| remove::run(&title, &path));
-            let skipped = scan::clean(plan, days);
-            let report = if delete {
-                let observed = before
-                    .zip(fs2::available_space(&drive).ok())
-                    .map(|(a, b)| i128::from(b) - i128::from(a));
-                match folder {
-                    Some(Err(why)) => format!("Nothing removed. {why}"),
-                    Some(Ok((removed, missed))) => {
-                        history::report("Remove", removed, missed, observed)
-                    }
-                    None => {
-                        history::report("Clean", (count - skipped) as u64, skipped as u64, observed)
-                    }
-                }
-            } else {
-                String::new()
-            };
+            if delete {
+                let outcome = cleanup(&drive, removal, plan, days, &stop, |p| {
+                    let _ = steps.try_send(Step::Started(p));
+                });
+                let _ = steps.try_send(Step::Finished(outcome));
+            }
+            drop(steps);
+            let report = String::new();
             scan::scan(days, |i| {
                 let _ = tx.try_send(i);
             });
@@ -291,6 +327,24 @@ impl Poo {
             )
         });
         cx.spawn(async move |this, cx| {
+            while let Ok(step) = progress.recv().await {
+                if this
+                    .update(cx, |s, cx| {
+                        match step {
+                            Step::Started(p) => s.progress = Some(p),
+                            Step::Finished(o) => {
+                                s.progress = None;
+                                s.outcome = Some(o);
+                                s.status = "Scanning…".into();
+                            }
+                        }
+                        cx.notify()
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
             while let Ok(i) = rx.recv().await {
                 if this
                     .update(cx, |s, cx| {
@@ -320,6 +374,145 @@ impl Poo {
         })
         .detach();
     }
+    /// Moves the Browse selection and scrolls the list to it.
+    fn select(&mut self, key: &str) -> bool {
+        let entries = view::layout(&self.items, self.filter, &self.collapsed);
+        let Some((k, ix)) = view::step(&entries, self.selected, key) else {
+            return false;
+        };
+        self.selected = Some(k);
+        self.list.scroll_to_item(ix);
+        true
+    }
+    fn reveal(&mut self, k: usize) {
+        if std::env::var_os("POO_WINDOW_TEST").is_some() {
+            return;
+        }
+        let Some(path) = self.items.get(k).map(|i| i.path.clone()) else {
+            return;
+        };
+        if !path.is_dir()
+            || std::process::Command::new("explorer.exe")
+                .arg(&path)
+                .spawn()
+                .is_err()
+        {
+            self.status = "Cannot open folder. Refresh and try again.".into();
+        }
+    }
+    fn pill(&self, status: view::Status) -> Div {
+        let (text, bg) = status.colors();
+        row()
+            .flex_shrink_0()
+            .h(px(22.))
+            .px(px(9.))
+            .rounded(px(6.))
+            .bg(rgb(bg))
+            .child(label(status.label(), 12., text).font_weight(FontWeight::SEMIBOLD))
+    }
+}
+/// Runs one confirmed cleanup, reporting each step. Stopping skips the steps not started yet.
+fn cleanup(
+    drive: &std::ffi::OsStr,
+    removal: Option<(String, std::path::PathBuf)>,
+    plan: Vec<(String, std::path::PathBuf, Vec<scan::File>)>,
+    days: u64,
+    stop: &AtomicBool,
+    mut report: impl FnMut(Progress),
+) -> Outcome {
+    let before = fs2::available_space(drive).ok();
+    let freed = || {
+        before
+            .zip(fs2::available_space(drive).ok())
+            .map_or(0, |(a, b)| i128::from(b) - i128::from(a))
+    };
+    let total = plan.len() + usize::from(removal.is_some());
+    let mut o = Outcome {
+        removed: 0,
+        skipped: 0,
+        left: 0,
+        before,
+        after: None,
+        error: None,
+        notes: vec![],
+    };
+    let mut kind = "Clean";
+    let mut done = 0;
+    if let Some((title, path)) = removal {
+        report(Progress {
+            done,
+            total,
+            current: title.clone(),
+            freed: 0,
+        });
+        kind = "Remove";
+        match remove::run(&title, &path) {
+            Ok((removed, skipped)) => {
+                o.removed = removed;
+                o.skipped = skipped;
+                o.notes.push(format!(
+                    "{title} itself stays. Only its contents were removed."
+                ));
+                if title == "Codex worktrees" {
+                    o.notes
+                        .push("Git confirmed every worktree was clean and pushed first.".into());
+                }
+            }
+            Err(why) => o.error = Some(why),
+        }
+        done += 1;
+    }
+    for (title, root, files) in plan {
+        if stop.load(Ordering::Relaxed) {
+            o.left += 1;
+            continue;
+        }
+        report(Progress {
+            done,
+            total,
+            current: title,
+            freed: freed(),
+        });
+        let count = files.len();
+        let skipped = scan::clean(vec![(root, files)], days);
+        o.removed += (count - skipped) as u64;
+        o.skipped += skipped as u64;
+        done += 1;
+    }
+    o.after = fs2::available_space(drive).ok();
+    if o.error.is_none() {
+        let observed = o
+            .before
+            .zip(o.after)
+            .map(|(a, b)| i128::from(b) - i128::from(a));
+        if history::report(kind, o.removed, o.skipped, observed).ends_with("History unavailable") {
+            o.notes
+                .push("The local cleanup history could not be updated.".into());
+        }
+    }
+    if o.skipped > 0 {
+        o.notes.push(format!(
+            "{} {} changed, in use or protected and stayed in place.",
+            o.skipped,
+            if o.skipped == 1 {
+                "file was"
+            } else {
+                "files were"
+            }
+        ));
+    }
+    if o.left > 0 {
+        o.notes.push(format!(
+            "Stopped. {} {} left unchanged.",
+            o.left,
+            if o.left == 1 {
+                "folder was"
+            } else {
+                "folders were"
+            }
+        ));
+    }
+    o
 }
 impl Render for Poo {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -413,6 +606,7 @@ impl Render for Poo {
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.page = k;
                         s.cancel();
+                        s.selected = None;
                         cx.notify()
                     })),
             )
@@ -559,7 +753,9 @@ impl Render for Poo {
                     + if self.history.is_some() { 80 } else { 0 }
                     + if self.ask { 40 } else { 0 }
                     + if self.review.is_some() { 20 } else { 0 }
-                    + if self.removing.is_some() { 80 } else { 0 },
+                    + if self.removing.is_some() { 80 } else { 0 }
+                    + if self.progress.is_some() { 160 } else { 0 }
+                    + if self.outcome.is_some() { 320 } else { 0 },
             ))
             .flex_1()
             .min_h_0()
@@ -568,11 +764,17 @@ impl Render for Poo {
             .pt(px(16.))
             .pb(px(25.))
             .gap(px(14.));
+        let browsing = self.page == 1
+            && self.progress.is_none()
+            && self.outcome.is_none()
+            && self.review.is_none()
+            && self.removing.is_none();
+        let mut extras = col().flex_shrink_0().gap(px(14.));
         if let Some(log) = &self.history {
-            body=body.child(col().gap_2().p_3().rounded_lg().bg(rgb(CARD)).flex_shrink_0().child(bold("Recent file cleanups",14.)).child(label("Observed free-space changes include other disk activity. Docker operations are excluded.",12.,GRAY)).child(label(log.clone(),12.,0x35383c)));
+            extras=extras.child(col().gap_2().p_3().rounded_lg().bg(rgb(CARD)).flex_shrink_0().child(bold("Recent file cleanups",14.)).child(label("Observed free-space changes include other disk activity. Docker operations are excluded.",12.,GRAY)).child(label(log.clone(),12.,0x35383c)));
         }
         if !self.report.is_empty() {
-            body = body.child(bold(self.report.clone(), 13.))
+            extras = extras.child(bold(self.report.clone(), 13.))
         }
         if self.ask {
             let prompt = format!(
@@ -593,13 +795,26 @@ impl Render for Poo {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            body=body.child(col().gap_2().p_3().bg(rgb(CARD)).rounded_lg().child(label("Copy a question for your assistant with bucket totals only. No paths or files are shared.",12.,GRAY)).child(row().child(self.button(cx,99,"Copy question",true,true).on_click(cx.listener(move|s,_,_,cx|{if std::env::var_os("POO_WINDOW_TEST").is_none(){cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));}s.ask=false;s.status="Question copied".into();cx.notify()})))));
+            extras=extras.child(col().gap_2().p_3().bg(rgb(CARD)).rounded_lg().child(label("Copy a question for your assistant with bucket totals only. No paths or files are shared.",12.,GRAY)).child(row().child(self.button(cx,99,"Copy question",true,true).on_click(cx.listener(move|s,_,_,cx|{if std::env::var_os("POO_WINDOW_TEST").is_none(){cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));}s.ask=false;s.status="Question copied".into();cx.notify()})))));
+        }
+        let mut extras = Some(extras);
+        // An empty container would still add the body's gap above the first card.
+        let has_extras = self.history.is_some() || self.ask || !self.report.is_empty();
+        if !browsing {
+            let extras = extras.take().unwrap_or_else(col);
+            if has_extras {
+                body = body.child(extras);
+            }
         }
         let removing = self.removing.and_then(|k| {
             let i = self.items.get(k)?;
             Some((i, remove::kind(&i.title)?))
         });
-        if let Some((i, kind)) = removing {
+        if let Some(p) = &self.progress {
+            body = body.child(self.cleaning_card(cx, p));
+        } else if let Some(o) = &self.outcome {
+            body = body.child(self.outcome_card(cx, o));
+        } else if let Some((i, kind)) = removing {
             body = body
                 .child(bold(format!("Remove {} permanently?", i.title), 19.))
                 .child(
@@ -807,6 +1022,28 @@ impl Render for Poo {
                         GRAY,
                     ))
                 }
+                for (c, name) in view::CONSEQUENCES.iter().enumerate() {
+                    let keys: Vec<_> = ids
+                        .iter()
+                        .copied()
+                        .filter(|&k| {
+                            self.items[k].eligible() > 0
+                                && view::consequence(self.items[k].group) == Some(c)
+                        })
+                        .collect();
+                    if !keys.is_empty() {
+                        body = body.child(self.consequence_section(cx, c, name, keys, ready));
+                    }
+                }
+                let kept: u64 = ids
+                    .iter()
+                    .filter(|&&k| self.items[k].eligible() == 0)
+                    .map(|&k| self.items[k].size)
+                    .sum();
+                if kept > 0 {
+                    body = body
+                        .child(bold(format!("Check first & kept · {}", fmt(kept)), 14.).mt(px(6.)))
+                }
             }
             if ids.is_empty() {
                 body = body.child(label(
@@ -825,10 +1062,14 @@ impl Render for Poo {
                     .any(|&k| self.items[k].group == g && self.items[k].eligible() > 0)
             });
             for part in groups {
+                // The Overview lists eligible items by consequence above, so only kept items stay here.
                 let keys: Vec<_> = ids
                     .iter()
                     .copied()
-                    .filter(|&k| self.items[k].group == part)
+                    .filter(|&k| {
+                        self.items[k].group == part
+                            && (self.page != 0 || self.items[k].eligible() == 0)
+                    })
                     .collect();
                 if keys.is_empty() {
                     continue;
@@ -1137,15 +1378,55 @@ impl Render for Poo {
                 root.track_focus(focus)
             })
             .on_key_down(cx.listener(|s, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    if s.ask || s.plans {
-                        s.ask = false;
-                        s.plans = false;
-                    } else {
-                        s.cancel();
-                        s.expanded = None;
+                let key = ev.keystroke.key.as_str();
+                if s.progress.is_some() {
+                    if key == "escape" {
+                        s.stop.store(true, Ordering::Relaxed);
+                        cx.notify()
                     }
-                    cx.notify();
+                    return;
+                }
+                if s.outcome.is_some() {
+                    if matches!(key, "escape" | "enter") {
+                        s.outcome = None;
+                        cx.notify()
+                    }
+                    return;
+                }
+                let browsing = s.page == 1 && s.review.is_none() && s.removing.is_none();
+                match key {
+                    "escape" => {
+                        if s.ask || s.plans {
+                            s.ask = false;
+                            s.plans = false;
+                        } else {
+                            s.cancel();
+                            s.expanded = None;
+                            s.selected = None;
+                        }
+                        cx.notify();
+                    }
+                    "up" | "down" | "home" | "end" if browsing => {
+                        if s.select(key) {
+                            cx.notify()
+                        }
+                    }
+                    "enter" if browsing => {
+                        if let Some(k) = s.selected {
+                            s.reveal(k);
+                            cx.notify()
+                        }
+                    }
+                    "left" | "right" if browsing => {
+                        if let Some(g) = s.selected.and_then(|k| s.items.get(k)).map(|i| i.group) {
+                            s.collapsed[g] = key == "left";
+                            if key == "left" {
+                                s.selected = None
+                            }
+                            cx.notify()
+                        }
+                    }
+                    _ => {}
                 }
             }))
             .when(!window.is_fullscreen(), |root| {
@@ -1158,9 +1439,623 @@ impl Render for Poo {
                     .min_h_0()
                     .bg(rgb(0xffffff))
                     .when(!self.hidden, |d| d.child(side.h_full()))
-                    .child(col().flex_1().min_w_0().h_full().child(heading).child(body)),
+                    .child(col().flex_1().min_w_0().h_full().child(heading).map(|d| {
+                        match extras.filter(|_| browsing) {
+                            Some(extras) => d.child(self.browse(cx, extras)),
+                            None => d.child(body),
+                        }
+                    })),
             )
     }
+}
+impl Poo {
+    /// Browse: filter chips, a list grouped by bucket and a details panel, after the macOS design.
+    fn browse(&self, cx: &Context<Self>, extras: Div) -> Div {
+        let mut chips = row()
+            .gap_2()
+            .flex_shrink_0()
+            .px(px(20.))
+            .pt(px(10.))
+            .pb(px(6.));
+        for (n, f) in view::Filter::ALL.into_iter().enumerate() {
+            let count = self
+                .items
+                .iter()
+                .filter(|i| f.matches(view::status(i)))
+                .count();
+            let on = self.filter == f;
+            chips = chips.child(
+                row()
+                    .id(("chip", n))
+                    .gap(px(6.))
+                    .h(px(30.))
+                    .px(px(11.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(if on { 0x9cc3f5 } else { 0xe1e1e3 }))
+                    .bg(rgb(if on { 0xe1eeff } else { 0xffffff }))
+                    .map(|d| self.feedback(cx, d, 140 + n, false, true))
+                    .child(
+                        icon(f.glyph(), if on { BLUE } else { 0x4a4a4f })
+                            .w_auto()
+                            .text_size(px(13.)),
+                    )
+                    .child(label(f.label(), 13., 0x222222))
+                    .child(label(count.to_string(), 12., GRAY))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.filter = f;
+                        s.selected = None;
+                        s.list.scroll_to_item(0);
+                        cx.notify()
+                    })),
+            )
+        }
+        let groups = view::groups(&self.items, self.filter);
+        let entries = view::layout(&self.items, self.filter, &self.collapsed);
+        let mut list = col()
+            .id("browse-list")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.list)
+            .px(px(20.))
+            .pb(px(25.));
+        if entries.is_empty() {
+            list = list.child(
+                label(
+                    if self.busy {
+                        "Scanning local folders…"
+                    } else {
+                        "Nothing matches this filter."
+                    },
+                    14.,
+                    GRAY,
+                )
+                .mt(px(12.)),
+            )
+        }
+        for entry in entries {
+            match entry {
+                view::Entry::Header(g) => {
+                    let keys = groups
+                        .iter()
+                        .find(|(x, _)| *x == g)
+                        .map(|(_, k)| k.as_slice())
+                        .unwrap_or_default();
+                    let total: u64 = keys.iter().map(|&k| self.items[k].size).sum();
+                    let eligible: u64 = keys.iter().map(|&k| self.items[k].eligible()).sum();
+                    let (name, glyph, color) = GROUPS[g];
+                    let open = !self.collapsed[g];
+                    list = list.child(
+                        row()
+                            .id(("group", g))
+                            .flex_shrink_0()
+                            .h(px(46.))
+                            .gap(px(8.))
+                            .border_b_1()
+                            .border_color(rgb(0xe3e3e5))
+                            .cursor_pointer()
+                            .child(
+                                label(if open { "\u{e70d}" } else { "\u{e76c}" }, 10., GRAY)
+                                    .font_family("Segoe Fluent Icons")
+                                    .w(px(14.)),
+                            )
+                            .child(icon(glyph, color).w_auto().text_size(px(15.)))
+                            .child(bold(name, 14.))
+                            .child(label(keys.len().to_string(), 12.5, GRAY).flex_1())
+                            .when(eligible > 0, |d| {
+                                d.child(label(format!("{} eligible", fmt(eligible)), 12., 0x00818c))
+                            })
+                            .child(bold(fmt(total), 14.).ml(px(12.)))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.collapsed[g] = !s.collapsed[g];
+                                if s.selected
+                                    .and_then(|k| s.items.get(k))
+                                    .is_some_and(|i| i.group == g)
+                                {
+                                    s.selected = None
+                                }
+                                cx.notify()
+                            })),
+                    )
+                }
+                view::Entry::Row(k) => {
+                    let i = &self.items[k];
+                    let status = view::status(i);
+                    let selected = self.selected == Some(k);
+                    list = list.child(
+                        row()
+                            .id(("browse", k))
+                            .flex_shrink_0()
+                            .h(px(58.))
+                            .px(px(10.))
+                            .gap(px(12.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .when(selected, |d| d.bg(rgb(0xdedee1)))
+                            .when(!selected, |d| d.hover(|d| d.bg(rgb(0xf1f1f3))))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(label(i.title.clone(), 13.5, 0x1f1f1f).truncate())
+                                    .child(label(subtitle(i), 11.5, GRAY).truncate()),
+                            )
+                            .child(self.pill(status))
+                            .child(row().w(px(74.)).flex_shrink_0().justify_end().child(label(
+                                view::ago(i.modified),
+                                12.,
+                                GRAY,
+                            )))
+                            .child(
+                                col()
+                                    .w(px(96.))
+                                    .flex_shrink_0()
+                                    .items_end()
+                                    .child(label(fmt(i.size), 13.5, 0x1f1f1f))
+                                    .when(i.eligible() > 0 && i.eligible() < i.size, |d| {
+                                        d.child(label(
+                                            format!("frees {}", fmt(i.eligible())),
+                                            11.,
+                                            GRAY,
+                                        ))
+                                    }),
+                            )
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.selected = Some(k);
+                                cx.notify()
+                            })),
+                    )
+                }
+            }
+        }
+        let panel = self
+            .selected
+            .and_then(|k| self.items.get(k).map(|i| (k, i)))
+            .map(|(k, i)| self.details(cx, k, i));
+        col()
+            .flex_1()
+            .min_h_0()
+            .child(extras.px(px(20.)))
+            .child(chips)
+            .child(
+                row()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .child(list)
+                    .when_some(panel, |d, p| d.child(p)),
+            )
+    }
+    fn details(&self, cx: &Context<Self>, k: usize, i: &Item) -> Stateful<Div> {
+        let status = view::status(i);
+        let fact = |name: &'static str, value: String| {
+            row()
+                .gap(px(12.))
+                .child(label(name, 12.5, GRAY).w(px(84.)).flex_shrink_0())
+                .child(
+                    label(value, 12.5, 0x222222)
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal(),
+                )
+        };
+        let mut actions =
+            row()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    self.button(cx, 130, "Reveal", false, true)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.reveal(k);
+                            cx.notify()
+                        })),
+                );
+        if i.eligible() > 0 {
+            actions = actions.child(
+                self.button(
+                    cx,
+                    131,
+                    format!("Clean {}…", fmt(i.eligible())),
+                    false,
+                    !self.busy,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.preview(&[k]);
+                    cx.notify()
+                })),
+            )
+        }
+        if remove::kind(&i.title).is_some() {
+            actions = actions.child(self.button(cx, 132, "Remove…", false, !self.busy).on_click(
+                cx.listener(move |s, _, _, cx| {
+                    s.confirm_removal(k);
+                    cx.notify()
+                }),
+            ))
+        }
+        if i.group == 3 {
+            actions = actions.child(
+                self.button(cx, 133, "Docker options", false, true)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.page = 9;
+                        s.selected = None;
+                        cx.notify()
+                    })),
+            )
+        }
+        let modified = i.modified.map_or_else(
+            || "unknown".into(),
+            |t| {
+                format!(
+                    "{} · {}",
+                    chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M"),
+                    view::ago(Some(t))
+                )
+            },
+        );
+        let mut panel = col()
+            .id("details")
+            .w(px(320.))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(rgb(0xe3e3e5))
+            .bg(rgb(0xf6f6f7))
+            .p(px(18.))
+            .gap(px(10.))
+            .child(bold(i.title.clone(), 16.))
+            .child(
+                label(i.path.display().to_string(), 11.5, 0x6b6b70)
+                    .font_family("Consolas")
+                    .whitespace_normal(),
+            )
+            .child(
+                row()
+                    .gap(px(10.))
+                    .items_start()
+                    .child(self.pill(status))
+                    .child(
+                        label(status.explain(), 12., 0x55555a)
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
+                    ),
+            )
+            .child(actions)
+            .child(div().flex_shrink_0().h(px(1.)).bg(rgb(0xe3e3e5)))
+            .child(fact("Size", fmt(i.size)))
+            .when_some(i.logical_disk, |d, n| d.child(fact("Logical", fmt(n))))
+            .child(fact("Eligible", fmt(i.eligible())))
+            .child(fact("Files", i.count.to_string()))
+            .child(fact("Modified", modified))
+            .child(fact("Bucket", GROUPS[i.group].0.into()))
+            .child(bold("Why", 13.).mt(px(6.)))
+            .child(label(reason(i.group, self.days()), 12.5, 0x333336).whitespace_normal())
+            .child(bold("When cleaned", 13.).mt(px(6.)))
+            .child(label(view::when_cleaned(i.group), 12.5, 0x333336).whitespace_normal());
+        if !i.review_entries.is_empty() {
+            panel = panel.child(bold("Largest items · review only", 13.).mt(px(6.)));
+            for e in i.review_entries.iter().take(5) {
+                let name = e.path.strip_prefix(&i.path).unwrap_or(&e.path);
+                panel = panel.child(
+                    row()
+                        .gap(px(8.))
+                        .child(
+                            label(name.display().to_string(), 12., 0x333336)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .child(label(fmt(e.bytes), 12., GRAY)),
+                )
+            }
+        }
+        panel
+    }
+    /// One Overview section of eligible items that share a cleanup consequence.
+    fn consequence_section(
+        &self,
+        cx: &Context<Self>,
+        c: usize,
+        name: &'static str,
+        keys: Vec<usize>,
+        ready: u64,
+    ) -> Div {
+        let amount: u64 = keys.iter().map(|&k| self.items[k].eligible()).sum();
+        let mut list = col()
+            .flex_shrink_0()
+            .rounded(px(12.))
+            .bg(rgb(CARD))
+            .overflow_hidden();
+        for &k in &keys {
+            let i = &self.items[k];
+            let (_, glyph, color) = GROUPS[i.group];
+            list = list.child(
+                row()
+                    .id(("cost", k))
+                    .px(px(10.))
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(0xeeeeef)))
+                    .child(
+                        row()
+                            .size(px(26.))
+                            .justify_center()
+                            .bg(rgb(color))
+                            .rounded(px(6.))
+                            .child(icon(glyph, 0xffffff).w_auto().text_size(px(14.))),
+                    )
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(56.))
+                            .when(k != keys[0], |d| d.border_t_1().border_color(rgb(0xddddde)))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        row()
+                                            .gap(px(8.))
+                                            .child(label(i.title.clone(), 13., 0x222222))
+                                            .child(label(
+                                                view::percent(i.eligible(), ready),
+                                                12.5,
+                                                GRAY,
+                                            )),
+                                    )
+                                    .child(
+                                        label(
+                                            format!(
+                                                "{} eligible · last modified {}",
+                                                file_count(i.files.len() as u64),
+                                                view::ago(i.modified)
+                                            ),
+                                            11.,
+                                            GRAY,
+                                        )
+                                        .truncate(),
+                                    ),
+                            )
+                            .child(label(fmt(i.eligible()), 13., GRAY))
+                            .child(
+                                icon("\u{e946}", GRAY)
+                                    .ml(px(10.))
+                                    .w_auto()
+                                    .text_size(px(12.)),
+                            ),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.page = 1;
+                        s.filter = view::Filter::All;
+                        s.collapsed = [false; 9];
+                        s.selected = Some(k);
+                        cx.notify()
+                    })),
+            )
+        }
+        col()
+            .flex_shrink_0()
+            .gap(px(6.))
+            .child(
+                row().justify_between().child(bold(name, 13.)).child(
+                    self.button(
+                        cx,
+                        120 + c,
+                        format!("Clean {}…", fmt(amount)),
+                        false,
+                        !self.busy,
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.preview(&keys);
+                        cx.notify()
+                    })),
+                ),
+            )
+            .child(list)
+    }
+    fn card(&self) -> Div {
+        col()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(8.))
+            .mt(px(30.))
+            .mx_auto()
+            .w(px(560.))
+            .p(px(28.))
+            .rounded(px(14.))
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgb(0xe3e3e5))
+            .shadow_md()
+    }
+    fn cleaning_card(&self, cx: &Context<Self>, p: &Progress) -> Div {
+        let share = if p.total == 0 {
+            0.
+        } else {
+            p.done as f32 / p.total as f32
+        };
+        let stopping = self.stop.load(Ordering::Relaxed);
+        self.card()
+            .child(
+                label("\u{e74d}", 36., 0x8a8a90)
+                    .font_family("Segoe Fluent Icons")
+                    .line_height(px(48.)),
+            )
+            .child(bold(
+                format!(
+                    "Cleaning {} of {}",
+                    (p.done + 1).min(p.total.max(1)),
+                    p.total.max(1)
+                ),
+                16.,
+            ))
+            .child(label(p.current.clone(), 13., GRAY))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(8.))
+                    .mt(px(10.))
+                    .rounded_full()
+                    .bg(rgb(0xeeeeee))
+                    .overflow_hidden()
+                    .child(div().h_full().w(relative(share)).bg(rgb(BLUE))),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(label(
+                        format!("Freed {}", fmt(p.freed.max(0) as u64)),
+                        13.,
+                        0x222222,
+                    ))
+                    .child(label(format!("{} of {} done", p.done, p.total), 13., GRAY)),
+            )
+            .child(
+                row().w_full().justify_end().mt(px(6.)).child(
+                    self.button(
+                        cx,
+                        150,
+                        if stopping { "Stopping…" } else { "Stop" },
+                        false,
+                        !stopping,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.stop.store(true, Ordering::Relaxed);
+                        cx.notify()
+                    })),
+                ),
+            )
+    }
+    fn outcome_card(&self, cx: &Context<Self>, o: &Outcome) -> Div {
+        let delta = o
+            .before
+            .zip(o.after)
+            .map(|(a, b)| i128::from(b) - i128::from(a));
+        let ok = o.error.is_none();
+        let headline = match (ok, delta) {
+            (false, _) => "Nothing removed".into(),
+            (true, Some(d)) if d > 0 => format!("Freed {}", fmt(d as u64)),
+            _ => "Cleanup finished".into(),
+        };
+        let mut card = self
+            .card()
+            .child(
+                row()
+                    .size(px(64.))
+                    .rounded_full()
+                    .justify_center()
+                    .bg(rgb(if ok { 0x34c759 } else { 0xe5a000 }))
+                    .child(
+                        label(if ok { "\u{e73e}" } else { "\u{e7ba}" }, 28., 0xffffff)
+                            .font_family("Segoe Fluent Icons"),
+                    ),
+            )
+            .child(bold(headline, 22.).mt(px(8.)))
+            .when_some(o.before.zip(o.after), |d, (a, b)| {
+                d.child(label(format!("{} → {} free", fmt(a), fmt(b)), 14., GRAY))
+            })
+            .child(label(
+                format!("{} removed · {} skipped", o.removed, o.skipped),
+                14.,
+                GRAY,
+            ));
+        if let Some(why) = &o.error {
+            card = card.child(label(why.clone(), 13., 0xa8322d).whitespace_normal())
+        }
+        if !o.notes.is_empty() {
+            let mut kept = col()
+                .w_full()
+                .gap(px(6.))
+                .mt(px(10.))
+                .p(px(16.))
+                .rounded(px(10.))
+                .bg(rgb(CARD))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(label("\u{ea18}", 15., 0x2f9e4f).font_family("Segoe Fluent Icons"))
+                        .child(bold("Kept safe", 14.).text_color(rgb(0x2f9e4f))),
+                );
+            for note in &o.notes {
+                kept = kept.child(
+                    label(note.clone(), 13., 0x55555a)
+                        .pl(px(24.))
+                        .whitespace_normal(),
+                )
+            }
+            card = card.child(kept)
+        }
+        card.child(
+            row().w_full().justify_end().mt(px(10.)).child(
+                self.button(cx, 151, "Done", true, true)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.outcome = None;
+                        cx.notify()
+                    })),
+            ),
+        )
+    }
+}
+fn subtitle(i: &Item) -> String {
+    let parent = i
+        .path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("{} · in {parent}", file_count(i.count))
+}
+/// Test only: renders the hidden test window as if its monitor used another scale, through the
+/// same WM_DPICHANGED path Windows uses. The message and its rectangle stay inside this process.
+fn emulate_dpi(window: &Window, dpi: u32) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::{HWND, RECT},
+        UI::WindowsAndMessaging::{GetWindowRect, SendMessageW, WM_DPICHANGED},
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = h.hwnd.get() as HWND;
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let scale = |n: i32| n * dpi as i32 / 96;
+    // The suggested rectangle lives until the process ends.
+    unsafe {
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return;
+        }
+    }
+    let rect = Box::leak(Box::new(RECT {
+        left: r.left,
+        top: r.top,
+        right: r.left + scale(r.right - r.left),
+        bottom: r.top + scale(r.bottom - r.top),
+    })) as *mut RECT as isize;
+    // Windows refuses to post this message because it carries a pointer. Sending it from
+    // another thread of this process delivers it when the window's thread next reads messages.
+    let hwnd = hwnd as isize;
+    std::thread::spawn(move || unsafe {
+        SendMessageW(
+            hwnd as HWND,
+            WM_DPICHANGED,
+            (dpi | dpi << 16) as usize,
+            rect,
+        );
+    });
 }
 fn titlebar(window: &Window, hidden: bool) -> Stateful<Div> {
     let control = |id: &'static str, glyph: &'static str, area: WindowControlArea| {
@@ -1262,7 +2157,15 @@ fn main() {
                 window_min_size: Some(size(px(850.), px(480.))),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
+                if background
+                    && let Some(dpi) = std::env::var("POO_TEST_DPI")
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .filter(|d| (97..=288).contains(d))
+                {
+                    emulate_dpi(window, dpi);
+                }
                 cx.new(|cx| {
                     // GPUI event routing only. Never activate the Windows test HWND.
                     let keyboard = cx.focus_handle();
