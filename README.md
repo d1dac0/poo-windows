@@ -112,6 +112,17 @@ Compacting deletes nothing inside Docker. It works with Docker stopped and does 
 
 A scan covers known default locations, including direct projects under source/repos, Codex worktrees and Apple/MobileSync/Backup. Browse and category views reuse the same list with full paths. Ask copies a question with bucket totals to the clipboard when requested, with no paths or file names. Fonts and icons come from Windows.
 
+In Browse, select **Codex worktrees** to see a read-only estimate of recognized
+build output per linked checkout under the default Codex worktree location.
+The estimate covers Git-ignored, untracked Cargo `target` and Android Gradle
+`android/.gradle` and `android/app/build` folders with matching project markers.
+It skips junctions, symbolic links, and multiply linked files. An incomplete
+estimate is marked partial, not reported as zero. Sizes are logical bytes
+already represented in the worktrees bucket; they are not eligible cleanup
+sizes. Poo does not check active or pinned Codex chats for this preview.
+The separate whole-folder **Remove** action is unchanged.
+
+
 Backups lists individual device folders for review. Remove applies to all device backups together. History shows the last ten file cleanups from %LOCALAPPDATA%\Poo\cleanup.tsv. It stores timestamps, actions, counts and observed disk changes without file paths. Docker operations are excluded. Container removal, backup restoration and tray integration are unavailable.
 
 ## Isolated Windows UI test
