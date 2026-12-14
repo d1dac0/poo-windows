@@ -17,7 +17,7 @@ Nothing runs on its own. Poo has no background service, no scheduled cleaning an
 Download the [Windows x64 executable and checksum](https://github.com/d1dac0/poo-windows/releases/latest). Run the executable on Windows 11. No installer or Rust toolchain is required. The binary is unsigned. Verify the SHA-256 digest with PowerShell before running it.
 
 ```powershell
-Get-FileHash .\Poo-v0.1.0-windows-x64.exe -Algorithm SHA256
+Get-FileHash .\Poo-v0.2.0-windows-x64.exe -Algorithm SHA256
 ```
 
 Start with **Clean** to review individual files. **Remove** applies to the entire selected folder, including recent files. Confirm only after reviewing its contents.
