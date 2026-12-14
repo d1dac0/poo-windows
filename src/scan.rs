@@ -15,9 +15,9 @@ pub const GROUPS: [(&str, &str, u32); 9] = [
     ("Worktrees", "\u{e8ab}", 0x9754ff),
     ("Logs, temp & trash", "\u{e74d}", 0xf6af00),
 ];
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub struct Identity(u32, u32, u32);
-fn identity(handle: &fs::File) -> Option<Identity> {
+fn file_information(handle: &fs::File) -> Option<(Identity, u32, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::*;
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
@@ -31,11 +31,30 @@ fn identity(handle: &fs::File) -> Option<Identity> {
     if data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return None;
     }
-    Some(Identity(
-        data.dwVolumeSerialNumber,
-        data.nFileIndexHigh,
-        data.nFileIndexLow,
+    Some((
+        Identity(
+            data.dwVolumeSerialNumber,
+            data.nFileIndexHigh,
+            data.nFileIndexLow,
+        ),
+        data.nNumberOfLinks,
+        (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
     ))
+}
+fn identity(handle: &fs::File) -> Option<Identity> {
+    file_information(handle).map(|(id, _, _)| id)
+}
+/// Open for metadata only, without following a reparse point.
+pub(crate) fn single_link_file(path: &Path) -> Option<Option<(Identity, u64)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let handle = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let (id, links, len) = file_information(&handle)?;
+    Some((links == 1).then_some((id, len)))
 }
 fn snapshot(path: &Path) -> Option<Identity> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -58,6 +77,7 @@ pub struct File {
 pub struct Item {
     pub root_id: Option<Identity>,
     pub review_entries: Vec<ReviewEntry>,
+    pub worktree_cache: Option<crate::worktree_cache::Breakdown>,
     pub logical_disk: Option<u64>,
     pub title: String,
     pub group: usize,
@@ -484,6 +504,9 @@ fn scan_with_workers(days: u64, workers: usize, mut emit: impl FnMut(Item)) {
                         ..Default::default()
                     };
                     walk(&mut i, &path, clean, days);
+                    if i.title == "Codex worktrees" {
+                        i.worktree_cache = Some(crate::worktree_cache::inspect(&path));
+                    }
                     i.review_entries.sort_by_key(|e| std::cmp::Reverse(e.bytes));
                     if i.incomplete
                         || (i.group == 1

@@ -4,6 +4,7 @@ mod history;
 mod remove;
 mod scan;
 mod view;
+mod worktree_cache;
 use gpui::{prelude::*, *};
 use scan::{GROUPS, Item};
 use std::sync::{
@@ -1736,6 +1737,55 @@ impl Poo {
             .child(label(reason(i.group, self.days()), 12.5, 0x333336).whitespace_normal())
             .child(bold("When cleaned", 13.).mt(px(6.)))
             .child(label(view::when_cleaned(i.group), 12.5, 0x333336).whitespace_normal());
+        if let Some(cache) = &i.worktree_cache {
+            panel = panel
+                .child(bold("Build output by worktree · read only", 13.).mt(px(6.)))
+                .child(
+                    label(
+                        "Recognized Git-ignored Cargo and Android Gradle output. Logical sizes are already included in Size, not cleanup estimates. Worktree activity and lock status are not checked.",
+                        12.,
+                        GRAY,
+                    )
+                    .whitespace_normal(),
+                );
+            if cache.partial {
+                panel = panel.child(
+                    label(
+                        "Some worktree folders were skipped or unreadable.",
+                        12.,
+                        GRAY,
+                    )
+                    .whitespace_normal(),
+                );
+            }
+            if cache.worktrees.is_empty() && !cache.partial {
+                panel = panel.child(label("No linked Git worktrees found here.", 12., GRAY));
+            }
+            for tree in &cache.worktrees {
+                let name = tree.path.strip_prefix(&i.path).unwrap_or(&tree.path);
+                panel = panel.child(
+                    label(name.display().to_string(), 12.5, 0x222222)
+                        .mt(px(5.))
+                        .whitespace_normal(),
+                );
+                if tree.partial {
+                    panel = panel.child(
+                        label(
+                            "Partial estimate · some paths could not be verified.",
+                            12.,
+                            GRAY,
+                        )
+                        .whitespace_normal(),
+                    );
+                }
+                if tree.outputs.is_empty() && !tree.partial {
+                    panel = panel.child(label("No recognized build output.", 12., GRAY));
+                }
+                for output in &tree.outputs {
+                    panel = panel.child(fact(output.relative_path, fmt(output.bytes)));
+                }
+            }
+        }
         if !i.review_entries.is_empty() {
             panel = panel.child(bold("Largest items · review only", 13.).mt(px(6.)));
             for e in i.review_entries.iter().take(5) {
